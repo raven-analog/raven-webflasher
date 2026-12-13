@@ -1,8 +1,10 @@
 # RAVEN Web Flasher
 
-**Detect goggles** reads the model and firmware over an existing ADB connection, then
-disconnects. It requires no root access. G3 and N3 use the same read-only check.
-N3 Early Alpha is detection only. The separate **Connect G3 only** flow is for G3.
+**Detect goggles** reads the model and firmware over ADB, then disconnects. With ADB off it turns
+ADB on first (root ADB, until the next restart; nothing is written). G3 and N3 take different routes,
+and the goggles' own answers over the USB service lane say which model it is before ADB is on; pick the
+model on the page when they don't. N3 Early Alpha is detection only. The separate **Connect G3 only**
+flow is for G3.
 
 Web flasher for DJI Goggles 3 (G3 Beta): pick a RAVEN build, try it in RAM, install it so it starts at every
 boot, update to a newer one. Runs in Chrome or Edge over WebUSB, nothing to install on the PC.
@@ -41,6 +43,7 @@ build version. It checks the firmware list of each package before selection and 
 - **N3 Early Alpha** uses `e3t_zv300`, incremental `29024` (01.00.0900). The flasher shows
   model and firmware only. [N3 bench testing](https://github.com/raven-analog/raven/pull/24)
   uses a separate RAM session. Preview the detection screen at `/flasher?mock=n3`.
+  The flasher can turn ADB on on 01.00.0900 only (below).
 - Unknown or conflicting identities stop before the install flow. The new detection logic
   has been tested with simulated properties and still needs verification on both models.
 
@@ -51,6 +54,31 @@ remove it first. Other mods, mod loaders or modified firmware are not supported;
 them and installs nothing.
 
 If tinkerglass USB is still active after uninstall, power the goggles off and back on before reconnecting. If the flasher reports an incomplete uninstall, finish removal with the tinkerglass app first. An unused version folder alone does not block installation. See [tinkerglass issue 153](https://github.com/tinkerglass-org/tinkerglass/issues/153).
+
+## Turning ADB on (`src/lib/duml.ts`, `src/lib/usb-enable.ts`)
+
+With ADB off the flasher opens the goggles' USB service lane (DUML on Interface 4), sends the
+handshake, and reads the model from the answers before anything else goes out: each module's version
+name (`00/01`: `zv902 gl Ver.04`, `zv300 gl Ver.A`), the identity push (`00/82`) and the firmware
+document the upgrade module serves in chunks (`00/4f`: `<device id="zv300"><firmware
+formal="01.00.0900"/>`). **If ADB is off** on the page is *Auto-detect*; pick G3 or N3 to send that
+route regardless (the log then says the goggles reported the other model).
+
+- **G3:** one service command to module `0x1b` (cmdset `0x07`, cmd `0x64`, payload `01`). It does
+  nothing on an N3.
+- **N3, firmware 01.00.0900 only:** the stock log export of `dji_blackbox` (module `0x5d`, answers
+  sender `0x0a` only) copies its client string unquoted into a root shell command
+  ([CVE-2026-133716](https://nvd.nist.gov/vuln/detail/CVE-2026-133716); LAP87/OpenDJI
+  `tools/duml/exp_blackbox_rce.py`). The flasher first asks whether the export answers and only then
+  sends `foo;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config
+  rndis,mass_storage,bulk,acm,adb`: what OpenDJI's `/data/dji/usb_adb.sh` does, without staging a
+  script on the goggles. A firmware document naming another version stops before that.
+- Neither model named in the answers and none picked: nothing beyond the handshake is sent.
+
+The success signal for both is the goggles leaving the USB bus; they come back with an ADB interface a
+few seconds later. The N3 route and the lane's model detection follow OpenDJI's transcripts and the G3
+1600 update capture, and still need a run on both models; the page keeps the step log under the
+buttons for that.
 
 ## Windows: "Unable to claim interface"
 
