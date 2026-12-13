@@ -57,8 +57,7 @@ function detectionOnly(id: Identity): GogState {
   const reason = id.model === "Unknown"
     ? "We couldn't confirm the model. Check the USB connection and try again."
     : !id.firmwareOk ? `This build does not match the tested ${id.model} firmware (${models[id.model].firmware}).`
-    : id.model === "G3" ? "G3 firmware confirmed. This read-only check has ended."
-    : "Your firmware matches the N3 test version. Browser-based RAM trials are not available yet.";
+    : `${id.model} firmware confirmed. This read-only check has ended.`;
   return {
     ...id, mode: { route: "blocked", reason }, permissive: false, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: false,
@@ -181,7 +180,7 @@ export class RealGoggles implements Goggles {
     const dev = this.need();
     const response = await dev.sh(IDENTITY_QUERY);
     const id = identify(response.code === 0 ? response.out : "");
-    if (id.model !== "G3" || !id.firmwareOk) return detectionOnly(id);
+    if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
     const permissive = firmwareOk ? await this.makePermissive() : (await this.selinuxMode()) === "Permissive";
     const probe = parseProbe((await dev.sh(PROBE)).out);
@@ -195,7 +194,8 @@ export class RealGoggles implements Goggles {
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
         : probe.natartos.present ? "natartos" : null,
       raven: installed ? s?.mods?.find((m) => m.kind === "mod")?.version ?? s?.version ?? "?" : null,
-      dir: installed ? s?.dir ?? null : null, ram: !!s?.ram, bootStart: !!s?.armed, bootStartPossible: firmwareOk,
+      // N3 boot start is unavailable (its boot hook is unverified): RAM trial or non-persistent install only
+      dir: installed ? s?.dir ?? null : null, ram: !!s?.ram, bootStart: !!s?.armed, bootStartPossible: firmwareOk && id.model === "G3",
       running: !!s?.session?.running, lastBoot: s?.last_boot ?? null, lastCrash: s?.last_crash ?? null,
     };
   }
@@ -346,7 +346,7 @@ export class RealGoggles implements Goggles {
 class MockGoggles implements Goggles {
   readonly mock = true;
   constructor(kind: MockKind = "clean") {
-    if (kind === "n3") this.s = detectionOnly({ model: "N3", firmware: models.N3.firmware, firmwareOk: true });
+    if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: false });
     if (kind === "installed") Object.assign(this.s, { raven: "0.2.9", dir: "v0.2.9-1a2b3c4d", bootStart: true, running: true, lastBoot: "ok" });
     if (kind === "tinkerglass") Object.assign(this.s, { other: "tinkerglass 0.3.0", mode: { route: "blocked", reason:
       "tinkerglass 0.3.0 is on these goggles (demo). tinkerglass isn't supported yet: support for adding RAVEN to tinkerglass is coming later. For now: remove tinkerglass with its own app (Uninstall), restart the goggles, then connect again." } });

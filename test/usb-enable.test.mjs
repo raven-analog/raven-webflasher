@@ -51,7 +51,7 @@ test("auto with no model in the answers: asks for the model and sends nothing mo
                    fakeGoggles({ ...G3, xmlId: "zv300" }),                 // both models named
                    fakeGoggles({ name: "PM420 GL", firmware: "01.00.1000" })]) {
     const e = await fails(t, enable(g));
-    assert.match(e.message, /did not say whether they are a Goggles 3 or a Goggles N3.*Pick the model/);
+    assert.match(e.message, /did not say whether they are a Goggles 3 or a Goggles N3.*Restart the goggles/);
     assert.equal(g.wire.length, HANDSHAKE);
     assert.equal(g.d.closed, 1);
     assert.equal(g.handlers.size, 0);
@@ -112,7 +112,7 @@ test("the goggles keep their USB: says so, and lets go of the lane", async t => 
 
   // G3 picked, but the goggles said N3
   const n3 = n3Goggles({}, Uint8Array.of(0xe8), () => {}), e2 = await fails(t, enable(n3, "G3"));
-  assert.match(e2.message, /They are a Goggles N3, and installing is for the G3: use Detect goggles/);
+  assert.match(e2.message, /They are a Goggles N3, not a Goggles 3/);
 
   // N3 picked, the export ran the command but returned an error (its answer names the reason)
   const n3err = fakeGoggles({ onEnable: (f, reply) => reply(Uint8Array.of(0xe8)) });

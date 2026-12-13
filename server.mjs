@@ -28,6 +28,7 @@ const DIST = join(here, "dist");
 const LIST_TTL_MS = 5 * 60 * 1000;
 const ID_RE = /^raven-[A-Za-z0-9._-]{1,80}$/;
 const CHANNELS = new Set(["stable", "latest", "test"]);
+const MODELS = new Set(["G3", "N3"]);
 
 const gh = (url, accept = "application/vnd.github+json") =>
   fetch(url, { headers: { accept, "user-agent": "raven-flasher", ...(TOKEN ? { authorization: `Bearer ${TOKEN}` } : {}) } });
@@ -44,6 +45,9 @@ export function checkEntry(e, release) {
   return {
     id: e.id, channel, title: s(e.title || e.id, 80), notes: s(e.notes, 2000), date: s(e.date || release?.published_at, 40),
     git: s(e.git, 40), mod_version: s(e.mod_version, 40), core: s(e.core, 40),
+    // the goggles model this package is for (G3 or N3); older entries without it are G3
+    ...(MODELS.has(e.model) ? { model: e.model } : {}),
+    ...(e.profile ? { profile: s(e.profile, 20) } : {}),
     firmware: Array.isArray(e.firmware) ? e.firmware.map((f) => s(f, 20)) : [],
     standalone: { size: sa.size, sha256: sa.sha256, url: `/api/bundle/${e.id}/standalone` },
   };

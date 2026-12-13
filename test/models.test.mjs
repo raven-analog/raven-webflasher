@@ -26,17 +26,26 @@ test("missing, conflicting and unrelated product IDs never select G3 by firmware
   }
 });
 
-test("only a matching G3 standalone package is selectable", () => {
+const n3pkg = { model: "N3", firmware: ["01.00.0900"], standalone: {} };
+
+test("a package is selectable only for its own model and firmware", () => {
+  // a G3 build (no model, or model G3) installs on a G3 only
   assert.ok(compatible(identify(g3), pkg));
+  assert.ok(compatible(identify(g3), { ...pkg, model: "G3" }));
   assert.ok(!compatible(identify(g3), { standalone: {} }));
   assert.ok(!compatible(identify(g3), { firmware: pkg.firmware }));
   assert.ok(!compatible(identify(g3), { ...pkg, firmware: ["01.00.0900"] }));
   assert.ok(!compatible(identify(n3), pkg));
   assert.ok(!compatible(identify(n3), { ...pkg, firmware: ["01.00.0900"] }));
+  // an N3 build installs on an N3 on 01.00.0900 only, never on a G3
+  assert.ok(compatible(identify(n3), n3pkg));
+  assert.ok(!compatible(identify(g3), n3pkg));
+  assert.ok(!compatible(identify(n3), { ...n3pkg, firmware: ["01.00.1600"] }));
+  assert.ok(!compatible(identify(n3), { ...n3pkg, model: "G3" }));
 });
 
-test("N3, unsupported firmware and failed queries stop after the identity read", async () => {
-  for (const [out, code] of [[n3, 0], ["", 0], [g3, 1], [g3.replace("38460", "0"), 0]]) {
+test("unsupported firmware and failed queries stop after the identity read", async () => {
+  for (const [out, code] of [["", 0], [g3, 1], [g3.replace("38460", "0"), 0], [n3.replace("29024", "0"), 0]]) {
     const g = new RealGoggles();
     const calls = [];
     g.need = () => ({ sh: async cmd => { calls.push(cmd); return { out, code }; } });
@@ -47,13 +56,14 @@ test("N3, unsupported firmware and failed queries stop after the identity read",
   }
 });
 
-test("a stale G3 selection cannot be applied after switching to N3", async () => {
+test("a build for another model is refused before anything is uploaded", async () => {
   const g = new RealGoggles();
   g.requirePermissive = async () => {};
-  g.need = () => ({ sh: async () => ({ out: n3, code: 0 }) });
+  // a healthy N3; the stale selection is a G3 build (pkg)
+  g.state = async () => ({ model: "N3", firmware: "01.00.0900", firmwareOk: true, mode: { route: "standalone" } });
   for (const target of ["ram", "vendor"]) {
     const steps = [];
-    await assert.rejects(g.run({ build: pkg }, { target, step: s => steps.push(s) }), /N3/);
+    await assert.rejects(g.run({ build: pkg }, { target, step: s => steps.push(s) }), /does not match/);
     assert.deepEqual(steps, ["check"]);
   }
 });
@@ -129,11 +139,11 @@ test("ADB off: detection turns it on by the model the lane names, then reads the
   assert.equal(g3g.wire.length, 29);          // handshake, the G3 enable
   assert.deepEqual(calls, [IDENTITY_QUERY, "closed"]);
 
-  // the lane names no model: nothing beyond the handshake, and the page is asked
+  // the lane names no model: nothing beyond the handshake, and the user is asked to retry
   const unknown = fakeGoggles({ name: "PM420 GL", firmware: null });
   calls = [];
   const e = await fails(t, new RealGoggles({ usb: unknown.usb }).inspect("auto"));
-  assert.match(e.message, /Pick the model/);
+  assert.match(e.message, /Restart the goggles/);
   assert.equal(unknown.wire.length, 28);
   assert.deepEqual(calls, []);
 });

@@ -112,7 +112,7 @@ export async function enableAdb(log: (s: string) => void, o: EnableOpts): Promis
     } catch { /* the goggles may drop off the bus mid-transfer */ }
     const reported = identifyLane(seen);
     const model = o.route === "G3" || o.route === "N3" ? o.route : reported.model;
-    if (model === "Unknown") throw new Error("The goggles did not say whether they are a Goggles 3 or a Goggles N3. Pick the model on the flasher page and try again.");
+    if (model === "Unknown") throw new Error("The goggles did not say whether they are a Goggles 3 or a Goggles N3. Restart the goggles and connect again.");
     if (reported.model !== "Unknown" && reported.model !== model) log(`the goggles report ${models[reported.model].name}; ${model} was picked`);
     log(models[model].name + (reported.firmware ? `, firmware ${reported.firmware}` : ""));
     if (model === "N3") await n3(d, lane, out, reported.firmware, log);
@@ -125,7 +125,7 @@ export async function enableAdb(log: (s: string) => void, o: EnableOpts): Promis
     if (!(await Promise.race([gone.then(() => true), sleep(8000).then(() => false)]))) {
       const reply = model === "N3" ? await answer(d, lane.in, 300, 0x19, 0x31).catch(() => undefined) : undefined;
       const why = model === "N3" && reply?.length ? ` (log export answer ${[...reply].map(hex).join(" ")}; later N3 firmware refuses it)`
-        : model === "G3" && reported.model === "N3" ? ". They are a Goggles N3, and installing is for the G3: use Detect goggles"
+        : model === "G3" && reported.model === "N3" ? ". They are a Goggles N3, not a Goggles 3"
         : "";
       throw new Error(`The goggles did not restart their USB${why}. Restart the goggles and try again.`);
     }

@@ -63,9 +63,10 @@ export function identifyLane(frames: readonly { cmdset: number; cmd: number; pay
   return { model: conflict ? "Unknown" : model, firmware };
 }
 
-// N3 bench testing currently uses a separate RAM session. The standalone
-// packages in the flasher are for G3, even when test builds are visible.
+// The flasher offers one installable package per model: g3_1600 for the G3, n3_0900 for the N3.
+// A build's `model` says which goggles it is for; older entries without it are G3.
 export function compatible(device: Identity, build: Build): boolean {
-  return device.model === "G3" && device.firmwareOk && device.firmware === models.G3.firmware &&
+  const model = build.model ?? "G3";
+  return device.model === model && device.firmwareOk && device.firmware === models[model].firmware &&
     !!build.standalone && Array.isArray(build.firmware) && build.firmware.includes(device.firmware);
 }

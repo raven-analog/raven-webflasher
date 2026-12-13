@@ -2,7 +2,7 @@
   import { compareVersions } from "../lib/version.ts";
   import { fetchBuilds, loadBuild, type Build, type Bundle } from "../lib/builds.ts";
   import { makeGoggles, type GogState, type Step } from "../lib/goggles.ts";
-  import { models, compatible, type Route } from "../lib/models.ts";
+  import { models, compatible } from "../lib/models.ts";
   import N3Feedback from "../components/N3Feedback.svelte";
   import { mockBuilds, mockLoad } from "../lib/mock.ts";
   import GoggleStatus, { type Status } from "../components/GoggleStatus.svelte";
@@ -22,9 +22,6 @@
   let showTest = $state(false);
   let selId = $state<string | null>(null);
   let bootStart = $state(true);
-  // which route turns ADB on when it is off: auto reads the model from the goggles' own answers
-  let route = $state<Route>("auto");
-  const ROUTES: [Route, string][] = [["auto", "Auto-detect"], ["G3", "G3"], ["N3", "N3"]];
   let trace = $state<string[]>([]);
 
   // the running (or last) install
@@ -37,8 +34,8 @@
   // only builds with a standalone package (RAVEN with its own runtime) can be installed here
   const matching = $derived(builds.filter((b) => st && compatible(st, b)));
   const visible = $derived(matching.filter((b) => showTest || b.channel !== "test"));
-  let inspected = $state(false);
-  const detectionOnly = $derived(st && (inspected || st.model !== "G3" || !st.firmwareOk));
+  // G3 and N3 (on their tested firmware) install; anything else is a read-only compatibility check
+  const detectionOnly = $derived(st && ((st.model !== "G3" && st.model !== "N3") || !st.firmwareOk));
   const sel = $derived(visible.find((b) => b.id === selId) ?? null);
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
@@ -76,16 +73,13 @@
 
   // what turning ADB on is doing; kept after an error, to show where it stopped
   const note = (s: string) => { busy = s; trace = [...trace.slice(-6), s]; };
-  const inspect = () => guard("Reading model and firmware...", async () => {
-    trace = [];
-    st = await gog.inspect(route, note);
-    inspected = true;
-    screen = "pick";
-  });
-  const back = () => { st = null; inspected = false; error = ""; trace = []; screen = "connect"; };
+  const back = () => { st = null; error = ""; trace = []; screen = "connect"; };
+  // One button: pick the goggles, auto-detect the model (G3 or N3), turn ADB on when it is off,
+  // then read the state. A G3 on the tested firmware lands on the build picker; an N3, an unknown
+  // model or untested firmware lands on the detection-only card. No model is chosen by hand.
   const connect = () => guard("Connecting…", async () => {
     trace = [];
-    await gog.connect(note, route === "N3" ? "N3" : "G3"); await refresh(); screen = "pick";
+    await gog.connect(note, "auto"); await refresh(); screen = "pick";
   });
 
   async function start(target: "ram" | "vendor") {
@@ -213,23 +207,16 @@
             <div class="msg warn">This browser has no WebUSB. Open this page in Chrome or Edge on a computer.</div>
           {:else}
             <div class="connect-actions">
-              <button class="btn red big" onclick={inspect} disabled={!!busy}>{busy || "Detect goggles"}</button>
-              <button class="btn" onclick={connect} disabled={!!busy}>Connect G3 only</button>
+              <button class="btn red big" onclick={connect} disabled={!!busy}>{busy || "Connect goggles"}</button>
             </div>
-            <div class="model" role="radiogroup" aria-label="Goggles model when ADB is off">
-              <span>If ADB is off</span>
-              {#each ROUTES as [r, label]}
-                <button role="radio" aria-checked={route === r} class:on={route === r} onclick={() => (route = r)} disabled={!!busy}>{label}</button>
-              {/each}
-            </div>
-            <p class="about">The flasher tells the model from the goggles' own answers over USB. With ADB off it turns on root ADB until the next restart; on N3 {models.N3.firmware} that goes through a bug in the stock log export.</p>
+            <p class="about">The flasher tells a Goggles 3 from a Goggles N3 by the goggles' own answers over USB, then does the rest on its own. With ADB off it turns on root ADB until the next restart; on N3 {models.N3.firmware} that goes through a bug in the stock log export.</p>
             {#if trace.length}
               <div class="trace" aria-live="polite">{#each trace as line}<span>{line}</span>{/each}</div>
             {/if}
           {/if}
           <div class="check">
             <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
-            <span>N3 Early Alpha · {models.N3.firmware} · detection only</span>
+            <span>N3 Early Alpha · {models.N3.firmware} only · RAM trial or install (bring-up)</span>
           </div>
           <div class="msg support">Use stock firmware. Remove tinkerglass and other mods before installing RAVEN on G3.</div>
         </div>
@@ -241,11 +228,7 @@
         <div class="card noloader">
           <h3>{st.model === "Unknown" ? "Model unconfirmed" : "Detection only"}</h3>
           <p>{st.mode.reason}</p>
-          {#if inspected}
-            <button class="btn" onclick={back}>Back to connection</button>
-          {:else}
-          <button class="btn" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>{busy || "Check again"}</button>
-          {/if}
+          <button class="btn" onclick={back}>Back to connection</button>
         </div>
       </section>
     {:else if screen === "pick" && st}
@@ -269,7 +252,8 @@
               : "RAVEN brings its own small runtime: nothing else is needed. It adds one entry to the goggles: ANALOG in Select Aircraft."}</span>
           </div>
           {#if st.mode.note}<div class="msg">{st.mode.note}</div>{/if}
-          <div class="msg warn">Don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. G3 support requires {models.G3.firmware}. Remove RAVEN first if you must change firmware.</div>
+          {#if st.model === "N3"}<div class="msg warn">N3 support is Early Alpha and still in bring-up: RAVEN installs and runs, but may not show an analog picture yet, and start-at-power-on is not available on N3. Only firmware {models.N3.firmware} is supported. A RAM trial leaves nothing behind after a reboot.</div>{/if}
+          <div class="msg warn">Don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. {st.model} support requires {st.model === "N3" ? models.N3.firmware : models.G3.firmware}. Remove RAVEN first if you must change firmware.</div>
           {#if blocked}<div class="msg warn">{blocked}</div>{/if}
         {/if}
         {#if st.ram}
@@ -330,7 +314,7 @@
             <h1>{run.ok ? (run.remove ? "RAVEN removed" : run.target === "ram" ? `${run.build?.title} runs from RAM` : `${run.build?.title} is installed`)
               : run.rolledBack ? "Health check failed: your previous version is back" : "That did not work"}</h1>
             <p>{run.ok ? (run.remove ? "The stock UI is running. Restart the goggles once (off and on) to finish: that also returns the radio fully to stock." : run.target === "ram" ? "Try it now: Select Aircraft → ANALOG. A reboot brings back what you had."
-              : `${st?.bootStart ? "Starts at every boot. " : ""}In the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
+              : `${st?.bootStart ? "Starts at every boot. " : ""}In the goggles: Select Aircraft → ANALOG.${st?.model === "N3" ? " N3 is bring-up: it may not show a picture yet, and it does not start at power-on." : ""} Don't upgrade or downgrade the DJI firmware from now on: ${st?.model === "N3" ? "N3" : "G3"} support requires ${st?.model === "N3" ? models.N3.firmware : models.G3.firmware}.`)
               : run.error ?? ""}</p>
           </div>
         {/if}
@@ -368,10 +352,7 @@
 
 <style>
   .connect-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-  .model{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:18px;color:var(--muted);font-size:14px}
-  .model button{padding:6px 13px;border-radius:999px;border:1px solid var(--line);background:var(--cell);font-size:13px;font-weight:600;color:var(--text)}
-  .model button.on{border-color:var(--red);color:#fff;background:rgba(237,1,1,.14)}
-  .about{color:var(--faint);font-size:13px;line-height:1.5;margin-top:10px;max-width:520px}
+  .about{color:var(--faint);font-size:13px;line-height:1.5;margin-top:18px;max-width:520px}
   .trace{display:flex;flex-direction:column;gap:2px;margin-top:12px;font:12.5px/1.5 ui-monospace,Consolas,monospace;color:var(--faint)}
   .flasher{position:relative;padding-bottom:64px;isolation:isolate}
   .backdrop{position:fixed;inset:0;z-index:-1;background:url(/feed.webp) center/cover;filter:blur(18px) brightness(.32) saturate(1.2);transform:scale(1.08)}

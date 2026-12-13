@@ -11,6 +11,8 @@ export interface Build {
   git: string;
   mod_version: string;   // RAVEN's version
   core: string;          // the runtime the build was made with
+  model?: "G3" | "N3";   // the goggles model this package is for; absent on older entries (then G3)
+  profile?: string;      // the build profile, e.g. g3_1600 or n3_0900
   firmware: string[];
   /** the standalone package (RAVEN with its own runtime), the one this flasher installs */
   standalone?: { size: number; sha256: string; url: string };
