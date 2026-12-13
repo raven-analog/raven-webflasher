@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { GogglesAdb, NoAdbError } from "../src/lib/adb.ts";
+import { GogglesAdb } from "../src/lib/adb.ts";
 import { RealGoggles } from "../src/lib/goggles.ts";
-import { compatible, identify, IDENTITY_QUERY } from "../src/lib/models.ts";
+import { compatible, identify, identifyLane, IDENTITY_QUERY } from "../src/lib/models.ts";
+import { pack, parseAll } from "../src/lib/duml.ts";
+import { fakeGoggles, fails, n3Goggles, run } from "./lane-fake.mjs";
 
 const g3 = "e3t_zv902\ne3t\n38460\n10.00.67.17\n";
 const n3 = "e3t\r\ne3t_zv300\r\n29024\r\n\r\n";
@@ -56,36 +58,121 @@ test("a stale G3 selection cannot be applied after switching to N3", async () =>
   }
 });
 
-test("read-only detection always uses the picker, reads identity once and disconnects", async t => {
+// ---- before ADB is on: the model and firmware on the USB service lane ----
+
+const lane = (cmd, payload, cmdset = 0) => parseAll(pack({ sender: 0x1f, receiver: 0x2a, seq: 1, flags: 0xc0, cmdset, cmd, payload }))[0];
+const hex = (s) => Uint8Array.from(Buffer.from(s, "hex"));
+const version = (name) => Uint8Array.of(0, 0x12, ...Buffer.from(name.padEnd(18, "\0")), 0, 0, 0xe8, 3, 0, 1, 1, 0, 0, 0xc0, 0);
+// 00/4f chunk of the upgrade module's firmware document: [status][size LE][offset-from-end LE][data]
+const doc = (text) => lane(0x4f, Uint8Array.of(0, text.length, 0, 0, 0, 0, 0, 0, 0, ...Buffer.from(text)));
+
+test("the lane names the model and the firmware before ADB is on", () => {
+  // LIVE N3 answers (OpenDJI tools/duml/tests, 26/11 transcript): 00/01 of module 0x1f, then of 0xbc
+  assert.deepEqual(identifyLane([lane(0x01, hex("00127a7633303020676c205665722e41000000000000e8030001010000c000"))]), { model: "N3", firmware: null });
+  assert.equal(identifyLane([lane(0x01, hex("00127a7633303020676c205665722e303200183e000a183e000a010000c000"))]).model, "N3");
+  // LIVE 00/82 push: "ZV300", NUL-padded
+  assert.equal(identifyLane([lane(0x82, hex("5a5633303000000000000000"))]).model, "N3");
+  // the G3 in the 1600 update capture: 00/01 answers "zv902 gl Ver.04"
+  assert.equal(identifyLane([lane(0x01, version("zv902 gl Ver.04"))]).model, "G3");
+  // the tail of the firmware document
+  assert.deepEqual(identifyLane([doc('<dji>\n<device id="zv300"><firmware formal="01.00.0900"/>\n</device>\n</dji>\n')]), { model: "N3", firmware: "01.00.0900" });
+  assert.deepEqual(identifyLane([doc('<device><firmware formal="01.00.1600"/><module>ZV902_E3T v10.00.67.17</module></device>')]), { model: "G3", firmware: "01.00.1600" });
+});
+
+test("a lane that names both models, or neither, names none", () => {
+  assert.equal(identifyLane([lane(0x01, version("zv902 gl Ver.04")), doc('<device id="zv300"><firmware formal="01.00.0900"/></device>')]).model, "Unknown");
+  assert.deepEqual(identifyLane([]), { model: "Unknown", firmware: null });
+  // failed and empty chunks carry nothing
+  assert.deepEqual(identifyLane([lane(0x4f, Uint8Array.of(0xe0)), lane(0x4f, new Uint8Array(9))]), { model: "Unknown", firmware: null });
+  // nor does another command set
+  assert.deepEqual(identifyLane([lane(0x4f, Buffer.from("zv300"), 0x19)]), { model: "Unknown", firmware: null });
+});
+
+// ---- detection: pick the goggles, turn ADB on when it is off, read the identity once, disconnect ----
+
+const adb = (out, calls) => ({ sh: async (cmd) => { calls.push(cmd); return { code: 0, out }; }, close: async () => calls.push("closed") });
+
+test("read-only detection picks the goggles, reads the identity once and disconnects", async t => {
+  let out = g3;
+  const calls = [];
+  t.mock.method(GogglesAdb, "on", async () => adb(out, calls));
+  const g = fakeGoggles({ adb: true });
   for (const raw of [g3, n3, n3.replace("29024", "99999"), ""]) {
-    const calls = [];
-    const open = t.mock.method(GogglesAdb, "open", async pick => {
-      assert.equal(pick, true);
-      return {
-        sh: async cmd => { calls.push(cmd); return { code: 0, out: raw }; },
-        close: async () => calls.push("closed"),
-      };
-    });
-    const g = new RealGoggles();
-    const st = await g.inspect();
+    out = raw; calls.length = 0;
+    const st = await run(t, new RealGoggles({ usb: g.usb }).inspect("auto"));
     assert.equal(st.model, identify(raw).model);
     assert.equal(st.mode.route, "blocked");
     assert.deepEqual(calls, [IDENTITY_QUERY, "closed"]);
-    await assert.rejects(g.state(), /not connected/);
-    open.mock.restore();
   }
+  assert.equal(g.usb.picked, 4);
+  assert.equal(g.wire.length, 0);    // ADB on: nothing goes over the service lane
 });
 
-test("detection stops when ADB is absent and closes on read failure", async t => {
-  const g = new RealGoggles();
-  const open = t.mock.method(GogglesAdb, "open", async () => { throw new NoAdbError(); });
-  await assert.rejects(g.inspect(), /existing ADB/);
-  assert.equal(open.mock.callCount(), 1);
-  let closed = false;
-  open.mock.mockImplementation(async () => ({
-    sh: async () => { throw new Error("read failed"); },
-    close: async () => { closed = true; },
-  }));
-  await assert.rejects(g.inspect(), /read failed/);
-  assert.equal(closed, true);
+test("ADB off: detection turns it on by the model the lane names, then reads the identity", async t => {
+  let calls = [];
+  t.mock.method(GogglesAdb, "on", async () => adb(n3, calls));
+  t.mock.method(GogglesAdb, "allowed", async () => adb(n3, calls));   // the goggles are back with ADB
+  const go = async (g, route) => {
+    calls = [];
+    const logs = [], st = await run(t, new RealGoggles({ usb: g.usb }).inspect(route, (s) => logs.push(s)));
+    return { st, logs };
+  };
+  const n3g = n3Goggles();
+  const a = await go(n3g, "auto");
+  assert.equal(n3g.usb.picked, 1);            // the picker, once
+  assert.equal(n3g.wire.length, 30);          // handshake, probe, enable
+  assert.ok(a.logs.includes("ADB is off: turning it on…") && a.logs.includes("ADB is on"));
+  assert.deepEqual(calls, [IDENTITY_QUERY, "closed"]);
+
+  const g3g = fakeGoggles({ name: "zv902 gl Ver.04", firmware: "01.00.1600", onEnable: (f, reply, drop) => drop() });
+  await go(g3g, "auto");
+  assert.equal(g3g.wire.length, 29);          // handshake, the G3 enable
+  assert.deepEqual(calls, [IDENTITY_QUERY, "closed"]);
+
+  // the lane names no model: nothing beyond the handshake, and the page is asked
+  const unknown = fakeGoggles({ name: "PM420 GL", firmware: null });
+  calls = [];
+  const e = await fails(t, new RealGoggles({ usb: unknown.usb }).inspect("auto"));
+  assert.match(e.message, /Pick the model/);
+  assert.equal(unknown.wire.length, 28);
+  assert.deepEqual(calls, []);
+});
+
+test("a dismissed picker stops detection", async t => {
+  const g = fakeGoggles({ adb: true });
+  g.usb.requestDevice = async () => { throw new DOMException("No device selected.", "NotFoundError"); };
+  const e = await fails(t, new RealGoggles({ usb: g.usb }).inspect("auto"));
+  assert.equal(e.message, "No goggles selected.");
+  assert.equal(g.wire.length, 0);
+});
+
+test("detection closes the connection when the identity read fails", async t => {
+  let closed = 0;
+  t.mock.method(GogglesAdb, "on", async () => ({ sh: async () => { throw new Error("read failed"); }, close: async () => { closed++; } }));
+  const g = fakeGoggles({ adb: true });
+  const e = await fails(t, new RealGoggles({ usb: g.usb }).inspect("auto"));
+  assert.match(e.message, /read failed/);
+  assert.equal(closed, 1);
+});
+
+test("connect: an allowed goggles needs no picker; otherwise the G3 route, or the page's N3", async t => {
+  const g = fakeGoggles(), calls = [];
+  let allowed = adb(g3, calls);
+  t.mock.method(GogglesAdb, "allowed", async () => allowed);
+  const real = new RealGoggles({ usb: g.usb });
+  await run(t, real.connect());
+  assert.equal(g.usb.picked, 0);
+  assert.equal(g.wire.length, 0);
+
+  // nothing allowed: pick, then turn ADB on with the page's route
+  let seen;
+  real.enable = async (log, o) => { seen = o; log("sending the ADB enable…"); return "enabled"; };
+  allowed = undefined;
+  const e1 = await fails(t, real.connect((s) => calls.push(s), "N3"));
+  assert.match(e1.message, /ADB should be on now/);
+  assert.equal(seen.route, "N3");
+  assert.equal(g.usb.picked, 1);
+  await fails(t, real.connect());
+  assert.equal(seen.route, "G3");
+  assert.ok(calls.includes("sending the ADB enable…"));
 });

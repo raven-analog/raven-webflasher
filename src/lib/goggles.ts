@@ -5,9 +5,9 @@
 // (AGPL-3.0-or-later, Copyright Zuim and contributors), cut down to one mod: upload an extracted
 // version to /data/raven/stage, `tgd commit` from the upload, start the session in the stock UI's
 // domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
-import { compatible, identify, IDENTITY_QUERY, models, type Identity } from "./models.ts";
+import { compatible, identify, IDENTITY_QUERY, models, type Identity, type Route } from "./models.ts";
 import type { Bundle } from "./builds.ts";
-import { GogglesAdb, NoAdbError, type AdbOpts } from "./adb.ts";
+import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb } from "./usb-enable.ts";
 import { PROBE, RAVEN, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package } from "./package.ts";
@@ -40,9 +40,11 @@ export interface RunResult { ok: boolean; rolledBack: boolean; error?: string; d
 
 export interface Goggles {
   readonly mock: boolean;
+  /** Read the model and firmware over ADB, then disconnect. With ADB off, the user picks the
+   *  goggles and ADB is turned on first (`route`); nothing else is sent or written. */
+  inspect(route: Route, log?: (s: string) => void): Promise<GogState>;
   /** Connect over ADB; when ADB is off, turn it on over the service interface first. */
-  inspect(): Promise<GogState>;
-  connect(log?: (s: string) => void): Promise<void>;
+  connect(log?: (s: string) => void, route?: Route): Promise<void>;
   state(): Promise<GogState>;
   run(bundle: Bundle, o: RunOpts): Promise<RunResult>;
   uninstall(purge: boolean, log: (s: string) => void): Promise<void>;
@@ -86,42 +88,53 @@ export class RealGoggles implements Goggles {
   readonly mock = false;
   private dev?: GogglesAdb;
   private adbOpts: AdbOpts;
+  enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
   private pkgs = new Map<string, Package>();
   constructor(adbOpts: AdbOpts = {}) { this.adbOpts = adbOpts; }
 
-  // A separate short-lived connection. Never fall back to service commands or installation.
-  async inspect(): Promise<GogState> {
+  // A separate short-lived connection: read the identity and disconnect. Never fall back to
+  // installation; with ADB off, only the enable itself goes over the service lane.
+  async inspect(route: Route, log: (s: string) => void = () => {}): Promise<GogState> {
+    const dev = await this.link(true, route, log);
     try {
-      const dev = await GogglesAdb.open(true, this.adbOpts);
-      try {
-        const response = await dev.sh(IDENTITY_QUERY);
-        return detectionOnly(identify(response.code === 0 ? response.out : ""));
-      } finally {
-        await dev.close();
-      }
-    } catch (e) {
-      if (e instanceof NoAdbError)
-        throw new Error("No ADB device selected. Detection requires an existing ADB connection.");
-      throw e;
+      const response = await dev.sh(IDENTITY_QUERY);
+      return detectionOnly(identify(response.code === 0 ? response.out : ""));
+    } finally {
+      await dev.close();
     }
   }
 
-  private async open() {
-    await this.dev?.close();
-    this.dev = await GogglesAdb.open(false, this.adbOpts);
-  }
-
-  async connect(log: (s: string) => void = () => {}) {
-    // goggles with ADB this site may already use: no picker
-    try { await this.open(); return; } catch { /* none yet */ }
+  /** An ADB connection. With `pick`, the user chooses the goggles: one with ADB off has it turned
+   *  on first. Without, a goggles this site may already open is used, or ADB is turned on. */
+  private async link(pick: boolean, route: Route, log: (s: string) => void): Promise<GogglesAdb> {
+    let device: USBDevice | undefined;
+    if (pick) {
+      device = await pickGoggles(this.adbOpts);
+      if (!device) throw new Error("No goggles selected.");
+      const d = adbDevice(device, this.adbOpts);
+      if (d) return GogglesAdb.on(d, this.adbOpts);
+    } else {
+      // goggles with ADB this site may already use: no picker
+      try { const d = await GogglesAdb.allowed(this.adbOpts); if (d) return d; } catch { /* none yet */ }
+    }
     // the picker lists the goggles with ADB on or off; with ADB off, turn it on first
-    if ((await enableAdbOverUsb(log)) === "already") { await this.open(); return; }
+    log("ADB is off: turning it on…");
+    device ??= await pickGoggles(this.adbOpts);
+    if (!device) throw new Error("No goggles selected.");
+    const on = await this.enable(log, { device, route, usb: this.adbOpts.usb });
     // the goggles come back with ADB after a few seconds; an allowed device needs no click
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; on === "enabled" && i < 19; i++) {
       await wait(1000);
-      try { await this.open(); log("ADB is on"); return; } catch { /* not back yet */ }
+      try { const d = await GogglesAdb.allowed(this.adbOpts); if (d) { log("ADB is on"); return d; } } catch { /* not back yet */ }
     }
-    throw new Error("ADB should be on now: click “Connect goggles” again.");
+    const d = await GogglesAdb.allowed(this.adbOpts);
+    if (d) { log("ADB is on"); return d; }
+    throw new Error("ADB should be on now: click the button again.");
+  }
+
+  async connect(log: (s: string) => void = () => {}, route: Route = "G3") {
+    await this.dev?.close();
+    this.dev = await this.link(false, route, log);
   }
 
   private need(): GogglesAdb {
@@ -342,11 +355,11 @@ class MockGoggles implements Goggles {
     model: "G3", firmware: models.G3.firmware, firmwareOk: true, permissive: true, mode: { route: "standalone" }, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: true, running: false, lastBoot: null, lastCrash: null,
   };
-  async inspect() {
+  async inspect(_route: Route) {
     const { model, firmware, firmwareOk } = this.s;
     return detectionOnly({ model, firmware, firmwareOk });
   }
-  async connect() { await wait(400); }
+  async connect(_log?: (s: string) => void, _route?: Route) { await wait(400); }
   async state() { await wait(150); return structuredClone(this.s); }
   async run(bundle: Bundle, o: RunOpts): Promise<RunResult> {
     const steps: Step[] = ["check", "prepare", "upload", "commit", "start", "health", "finish"];

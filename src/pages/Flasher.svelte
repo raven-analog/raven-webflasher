@@ -2,7 +2,7 @@
   import { compareVersions } from "../lib/version.ts";
   import { fetchBuilds, loadBuild, type Build, type Bundle } from "../lib/builds.ts";
   import { makeGoggles, type GogState, type Step } from "../lib/goggles.ts";
-  import { models, compatible } from "../lib/models.ts";
+  import { models, compatible, type Route } from "../lib/models.ts";
   import N3Feedback from "../components/N3Feedback.svelte";
   import { mockBuilds, mockLoad } from "../lib/mock.ts";
   import GoggleStatus, { type Status } from "../components/GoggleStatus.svelte";
@@ -22,6 +22,10 @@
   let showTest = $state(false);
   let selId = $state<string | null>(null);
   let bootStart = $state(true);
+  // which route turns ADB on when it is off: auto reads the model from the goggles' own answers
+  let route = $state<Route>("auto");
+  const ROUTES: [Route, string][] = [["auto", "Auto-detect"], ["G3", "G3"], ["N3", "N3"]];
+  let trace = $state<string[]>([]);
 
   // the running (or last) install
   type Phase = "download" | "upload" | "start" | "finish";
@@ -70,13 +74,19 @@
     ensureSelection();
   }
 
+  // what turning ADB on is doing; kept after an error, to show where it stopped
+  const note = (s: string) => { busy = s; trace = [...trace.slice(-6), s]; };
   const inspect = () => guard("Reading model and firmware...", async () => {
-    st = await gog.inspect();
+    trace = [];
+    st = await gog.inspect(route, note);
     inspected = true;
     screen = "pick";
   });
-  const back = () => { st = null; inspected = false; error = ""; screen = "connect"; };
-  const connect = () => guard("Connecting…", async () => { await gog.connect((s) => (busy = s)); await refresh(); screen = "pick"; });
+  const back = () => { st = null; inspected = false; error = ""; trace = []; screen = "connect"; };
+  const connect = () => guard("Connecting…", async () => {
+    trace = [];
+    await gog.connect(note, route === "N3" ? "N3" : "G3"); await refresh(); screen = "pick";
+  });
 
   async function start(target: "ram" | "vendor") {
     const b = sel;
@@ -198,7 +208,7 @@
         <div class="copy">
           <p class="kicker">RAVEN Flasher</p>
           <h1>Install RAVEN<br /><span>from your browser.</span></h1>
-          <p class="lead">Connect over USB-C and power on your goggles. Check the model and firmware over an existing ADB connection. This check needs no root access.</p>
+          <p class="lead">Connect over USB-C and power on your goggles. The flasher reads the model and firmware over ADB, and turns ADB on first when it is off.</p>
           {#if !usb && !mock}
             <div class="msg warn">This browser has no WebUSB. Open this page in Chrome or Edge on a computer.</div>
           {:else}
@@ -206,6 +216,16 @@
               <button class="btn red big" onclick={inspect} disabled={!!busy}>{busy || "Detect goggles"}</button>
               <button class="btn" onclick={connect} disabled={!!busy}>Connect G3 only</button>
             </div>
+            <div class="model" role="radiogroup" aria-label="Goggles model when ADB is off">
+              <span>If ADB is off</span>
+              {#each ROUTES as [r, label]}
+                <button role="radio" aria-checked={route === r} class:on={route === r} onclick={() => (route = r)} disabled={!!busy}>{label}</button>
+              {/each}
+            </div>
+            <p class="about">The flasher tells the model from the goggles' own answers over USB. With ADB off it turns on root ADB until the next restart; on N3 {models.N3.firmware} that goes through a bug in the stock log export.</p>
+            {#if trace.length}
+              <div class="trace" aria-live="polite">{#each trace as line}<span>{line}</span>{/each}</div>
+            {/if}
           {/if}
           <div class="check">
             <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
@@ -348,6 +368,11 @@
 
 <style>
   .connect-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .model{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:18px;color:var(--muted);font-size:14px}
+  .model button{padding:6px 13px;border-radius:999px;border:1px solid var(--line);background:var(--cell);font-size:13px;font-weight:600;color:var(--text)}
+  .model button.on{border-color:var(--red);color:#fff;background:rgba(237,1,1,.14)}
+  .about{color:var(--faint);font-size:13px;line-height:1.5;margin-top:10px;max-width:520px}
+  .trace{display:flex;flex-direction:column;gap:2px;margin-top:12px;font:12.5px/1.5 ui-monospace,Consolas,monospace;color:var(--faint)}
   .flasher{position:relative;padding-bottom:64px;isolation:isolate}
   .backdrop{position:fixed;inset:0;z-index:-1;background:url(/feed.webp) center/cover;filter:blur(18px) brightness(.32) saturate(1.2);transform:scale(1.08)}
   .backdrop:after{content:"";position:absolute;inset:0;background:radial-gradient(800px 420px at 18% 20%,rgba(237,1,1,.16),transparent 70%),linear-gradient(180deg,rgba(7,9,12,.35),rgba(7,9,12,.85))}

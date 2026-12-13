@@ -1,7 +1,7 @@
 // ADB over WebUSB to the goggles, with ya-webadb (MIT, https://github.com/yume-chan/ya-webadb).
 import { Adb, AdbDaemonTransport, type AdbCredentialStore } from "@yume-chan/adb";
 import AdbWebCredentialStore from "@yume-chan/adb-credential-web";
-import { AdbDaemonWebUsbDevice, AdbDaemonWebUsbDeviceManager } from "@yume-chan/adb-daemon-webusb";
+import { AdbDaemonWebUsbDevice, AdbDaemonWebUsbDeviceManager, matchFilters } from "@yume-chan/adb-daemon-webusb";
 import { ReadableStream } from "@yume-chan/stream-extra";
 import { DJI_VID } from "./usb-enable.ts";
 
@@ -10,14 +10,25 @@ const FILTERS = [{ vendorId: DJI_VID, classCode: 0xff, subclassCode: 0x42, proto
 /** Optional overrides (tests run the same code from Node with another WebUSB and key store). */
 export interface AdbOpts { usb?: USB; credentials?: AdbCredentialStore }
 
-function manager(o: AdbOpts = {}) {
-  if (o.usb) return new AdbDaemonWebUsbDeviceManager(o.usb);
-  const m = AdbDaemonWebUsbDeviceManager.BROWSER;
-  if (!m) throw new Error("WebUSB is not available in this browser (use Chrome or Edge)");
-  return m;
+function webusb(o: AdbOpts = {}): USB {
+  if (o.usb) return o.usb;
+  const usb = typeof navigator === "undefined" ? undefined : navigator.usb;
+  if (!usb) throw new Error("WebUSB is not available in this browser (use Chrome or Edge)");
+  return usb;
 }
 
-export class NoAdbError extends Error {}
+/** The goggles from the browser's picker, ADB on or off; undefined when the picker was dismissed.
+ *  (ya-webadb's own picker only lists devices with ADB on.) */
+export async function pickGoggles(o: AdbOpts = {}): Promise<USBDevice | undefined> {
+  try { return await webusb(o).requestDevice({ filters: [{ vendorId: DJI_VID }] }); }
+  catch (e) { if ((e as { name?: unknown } | null)?.name === "NotFoundError") return undefined; throw e; }
+}
+
+/** ADB on a USB device the page holds: undefined when it has no ADB interface. */
+export const adbDevice = (d: USBDevice, o: AdbOpts = {}): AdbDaemonWebUsbDevice | undefined => {
+  const i = matchFilters(d, [...FILTERS]);
+  return i ? new AdbDaemonWebUsbDevice(d, i, webusb(o)) : undefined;
+};
 
 export interface Shell { out: string; code: number }
 
@@ -26,12 +37,8 @@ export class GogglesAdb {
   usb: USBDevice;
   private constructor(adb: Adb, usb: USBDevice) { this.adb = adb; this.usb = usb; }
 
-  /** A goggles already allowed for this site (no click), or the browser's picker. */
-  static async open(pick: boolean, o: AdbOpts = {}): Promise<GogglesAdb> {
-    const usb = manager(o);
-    const d = pick ? await usb.requestDevice({ filters: [...FILTERS] })
-      : (await usb.getDevices({ filters: [...FILTERS] }))[0];
-    if (!d) throw new NoAdbError("No goggles with ADB found. Click “Connect goggles” again.");
+  /** Open ADB on a goggles; throws when another program uses its ADB interface. */
+  static async on(d: AdbDaemonWebUsbDevice, o: AdbOpts = {}): Promise<GogglesAdb> {
     let conn;
     try { conn = await d.connect(); } catch (e) {
       if (e instanceof AdbDaemonWebUsbDevice.DeviceBusyError)
@@ -42,6 +49,12 @@ export class GogglesAdb {
       serial: d.serial, connection: conn, credentialStore: o.credentials ?? new AdbWebCredentialStore("RAVEN Flasher"),
     });
     return new GogglesAdb(new Adb(transport), d.raw);
+  }
+
+  /** A goggles with ADB that this site may already open (no click); undefined when there is none. */
+  static async allowed(o: AdbOpts = {}): Promise<GogglesAdb | undefined> {
+    const d = (await new AdbDaemonWebUsbDeviceManager(webusb(o)).getDevices({ filters: [...FILTERS] }))[0];
+    return d ? GogglesAdb.on(d, o) : undefined;
   }
 
   /** Run a shell command; returns its output and exit code. */

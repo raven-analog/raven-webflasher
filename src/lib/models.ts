@@ -30,6 +30,39 @@ export function identify(output: string): Identity {
   return { model, firmwareOk, firmware: firmwareOk ? profile.firmware : incremental ? "Build " + incremental : "Unknown" };
 }
 
+/** Which route turns ADB on: the model the USB service lane reports, or the page's choice. */
+export type Route = "auto" | keyof typeof models;
+
+/** What the USB service lane reports while ADB is still off. */
+export interface LaneIdentity { model: Identity["model"]; firmware: string | null }
+
+const latin1 = new TextDecoder("latin1"), utf8 = new TextDecoder();
+const product = (m: keyof typeof models) => models[m].product.split("_").pop()!.toLowerCase();
+
+/** The model and firmware in the answers to the service lane handshake (duml.ts parses them):
+ *  each module's version name (00/01: "zv300 gl Ver.A"), what the goggles push about itself
+ *  (00/82: "ZV300") and the firmware document the upgrade module serves in chunks (00/4f, each
+ *  `[status][size LE][offset LE][data]`: `<device id="zv300"><firmware formal="01.00.0900"/>`).
+ *  Both models answer the same handshake, so this tells them apart before ADB is on. */
+export function identifyLane(frames: readonly { cmdset: number; cmd: number; payload: Uint8Array }[]): LaneIdentity {
+  let model: Identity["model"] = "Unknown", firmware: string | null = null, conflict = false;
+  for (const f of frames) {
+    if (f.cmdset !== 0) continue;
+    const p = f.payload;
+    let text = "";
+    if (f.cmd === 0x01 || f.cmd === 0x82) text = latin1.decode(p);
+    else if (f.cmd === 0x4f && p[0] === 0 && p.length >= 9) {
+      const size = p[1] | (p[2] << 8) | (p[3] << 16) | (p[4] << 24);
+      text = utf8.decode(p.subarray(9, 9 + size));
+    } else continue;
+    const code = /zv(902|300)/i.exec(text)?.[0].toLowerCase();
+    const m = code === product("G3") ? "G3" : code === product("N3") ? "N3" : null;
+    if (m) { if (model === "Unknown") model = m; else if (model !== m) conflict = true; }
+    firmware ??= /<firmware\s+formal="([^"]+)"/.exec(text)?.[1] ?? null;
+  }
+  return { model: conflict ? "Unknown" : model, firmware };
+}
+
 // N3 bench testing currently uses a separate RAM session. The standalone
 // packages in the flasher are for G3, even when test builds are visible.
 export function compatible(device: Identity, build: Build): boolean {
