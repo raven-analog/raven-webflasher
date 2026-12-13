@@ -1,6 +1,6 @@
 # RAVEN Web Flasher
 
-Web page for DJI Goggles 3: pick a RAVEN build, try it in RAM, install it so it starts at every
+Web flasher for DJI Goggles 3 (G3 Beta): pick a RAVEN build, try it in RAM, install it so it starts at every
 boot, update to a newer one. Runs in Chrome or Edge over WebUSB, nothing to install on the PC.
 
 RAVEN installs **standalone**: with its own small runtime (raven-analog/raven `standalone/`,
@@ -30,7 +30,17 @@ pnpm run check          # type check
 
 ## Supported setups
 
-For now RAVEN supports **fully stock** DJI Goggles 3 on firmware 01.00.1600 only: this flasher
+After USB connection, the flasher reads Android product name, device, incremental build and DJI
+build version. It checks the firmware list of each package before selection and again before installation.
+
+- **G3 Beta** uses `e3t_zv902`, incremental `38460`, DJI build `10.00.67.17` (01.00.1600).
+- **N3 Early Alpha** uses `e3t_zv300`, incremental `29024` (01.00.0900). The flasher shows
+  model and firmware only. [N3 bench testing](https://github.com/raven-analog/raven/pull/24)
+  uses a separate RAM session. Preview the detection screen at `/flasher?mock=n3`.
+- Unknown or conflicting identities stop before the install flow. The new detection logic
+  has been tested with simulated properties and still needs verification on both models.
+
+For **fully stock** DJI Goggles 3 on firmware 01.00.1600, this flasher
 installs RAVEN standalone. **tinkerglass is not supported yet**; adding RAVEN to an installed
 tinkerglass from this site is planned. Until then the flasher detects tinkerglass and asks to
 remove it first. Other mods, mod loaders or modified firmware are not supported; the flasher detects

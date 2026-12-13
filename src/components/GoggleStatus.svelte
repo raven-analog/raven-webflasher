@@ -3,7 +3,7 @@
   export type Status =
     | { kind: "plug" }
     | { kind: "busy"; title: string }
-    | { kind: "ready"; rows: [string, string][] }
+    | { kind: "ready"; rows: [string, string][]; detectionOnly?: boolean }
     | { kind: "work"; title: string; phase: string; pct: number }
     | { kind: "ok"; title: string; sub: string }
     | { kind: "fail"; title: string; sub: string };
@@ -44,7 +44,7 @@
         <div class="rows">
           {#each status.rows as [k, v]}<div class="row"><span>{k}</span><b>{v}</b></div>{/each}
         </div>
-        <span class="s next">Pick a build <em>›</em></span>
+        {#if !status.detectionOnly}<span class="s next">Pick a build <em>›</em></span>{/if}
       {:else if status.kind === "work"}
         <b class="t">{status.title}</b>
         <span class="s">{status.phase}</span>

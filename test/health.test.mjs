@@ -7,12 +7,12 @@ async function install(after) {
   const steps = [], commands = [];
   g.pkgs.set("test", { dir: "test", files: [] });
   g.requirePermissive = g.upload = g.startSession = async () => {};
-  g.state = async () => ({ mode: { route: "standalone" }, firmwareOk: true });
+  g.state = async () => ({ mode: { route: "standalone" }, model: "G3", firmware: "01.00.1600", firmwareOk: true });
   g.status = async () => ({ last_crash: "old crash" });
   g.need = () => ({ sh: async () => {} });
   g.tgd = async cmd => { commands.push(cmd); return {}; };
   g.waitHealthy = async () => after;
-  const result = await g.run({ build: { id: "test" } }, {
+  const result = await g.run({ build: { id: "test", firmware: ["01.00.1600"], standalone: {} } }, {
     target: "vendor", bootStart: true, log() {}, step: s => steps.push(s),
   });
   return { result, steps, commands };

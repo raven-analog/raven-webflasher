@@ -1,7 +1,9 @@
 <script lang="ts">
   import { compareVersions } from "../lib/version.ts";
   import { fetchBuilds, loadBuild, type Build, type Bundle } from "../lib/builds.ts";
-  import { makeGoggles, SUPPORTED_FIRMWARE, type GogState, type MockKind, type Step } from "../lib/goggles.ts";
+  import { makeGoggles, type GogState, type Step } from "../lib/goggles.ts";
+  import { models, compatible } from "../lib/models.ts";
+  import N3Feedback from "../components/N3Feedback.svelte";
   import { mockBuilds, mockLoad } from "../lib/mock.ts";
   import GoggleStatus, { type Status } from "../components/GoggleStatus.svelte";
 
@@ -9,7 +11,7 @@
   const mock = q.has("mock");
   // ?mock=installed / ?mock=tinkerglass: pretend goggles with RAVEN on them / with tinkerglass
   const mk = q.get("mock");
-  const gog = makeGoggles(mock, (mk === "installed" || mk === "tinkerglass" ? mk : "clean") as MockKind);
+  const gog = makeGoggles(mock, mk === "installed" || mk === "tinkerglass" || mk === "n3" ? mk : "clean");
 
   type Screen = "connect" | "pick" | "install" | "done";
   let screen = $state<Screen>("connect");
@@ -29,11 +31,13 @@
 
   const usb = typeof navigator !== "undefined" && "usb" in navigator;
   // only builds with a standalone package (RAVEN with its own runtime) can be installed here
-  const visible = $derived(builds.filter((b) => (showTest || b.channel !== "test") && !!b.standalone));
+  const matching = $derived(builds.filter((b) => st && compatible(st, b)));
+  const visible = $derived(matching.filter((b) => showTest || b.channel !== "test"));
+  const detectionOnly = $derived(st && (st.model !== "G3" || !st.firmwareOk));
   const sel = $derived(visible.find((b) => b.id === selId) ?? null);
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
-    : !st.firmwareOk ? `firmware ${st.firmware}: RAVEN needs ${SUPPORTED_FIRMWARE.join(" or ")}`
+    : detectionOnly ? "No installation available for this device."
     : !st.permissive ? "SELinux stayed enforcing: reconnect, or restart the goggles and connect again"
     : "");
 
@@ -61,7 +65,7 @@
 
   async function refresh() {
     st = await gog.state();
-    builds = mock ? mockBuilds : await fetchBuilds();
+    builds = st.mode.route === "blocked" ? [] : mock ? mockBuilds : await fetchBuilds();
     ensureSelection();
   }
 
@@ -69,7 +73,7 @@
 
   async function start(target: "ram" | "vendor") {
     const b = sel;
-    if (!b || !st) return;
+    if (!b || !st || !compatible(st, b)) return;
     // the checker decides; a blocked one installs nothing (buttons are off then too)
     if (st.mode.route === "blocked") { error = `${st.mode.reason} Nothing was installed.`; return; }
     run = { build: b, target, remove: false, phase: "download", pct: 0, log: [] };
@@ -147,6 +151,11 @@
         ? { kind: "ok", title: run.remove ? "RAVEN removed" : "Ready to fly", sub: run.remove ? "Back to stock digital." : "Select Aircraft → ANALOG" }
         : { kind: "fail", title: run.rolledBack ? "Rolled back" : "That did not work", sub: run.rolledBack ? "Your previous version is back." : "The log on the left says why." };
     }
+    if (st && detectionOnly) {
+      return { kind: "ready", detectionOnly: true, rows: [
+        ["Model", st.model], ["Firmware", st.firmware], ["Mode", "Detection only"],
+      ] };
+    }
     if (st) {
       return { kind: "ready", rows: [
         ["Firmware", st.firmware],
@@ -165,11 +174,11 @@
   <div class="bar">
   <div class="status">
     {#if mock}<span class="mock">Demo mode</span>{/if}
-    {#if st}<span><i class="dot"></i>Goggles 3 · {st.firmware}</span>{:else}<span><i class="dot off"></i>No goggles connected</span>{/if}
+    {#if st}<span><i class="dot"></i>{st.model === "Unknown" ? "Unknown goggles" : st.model + " · " + models[st.model].stage} · {st.firmware}</span>{:else}<span><i class="dot off"></i>No goggles connected</span>{/if}
   </div>
 
   <nav class="steps">
-    {#each ["Connect", "Pick a build", "Install"] as label, i}
+    {#each detectionOnly ? ["Connect", "Compatibility"] : ["Connect", "Pick a build", "Install"] as label, i}
       <div class="step" class:on={i === stepNo} class:done={i < stepNo}><b>{i < stepNo ? "✓" : i + 1}</b>{label}</div>
     {/each}
   </nav>
@@ -182,17 +191,29 @@
         <div class="copy">
           <p class="kicker">RAVEN Flasher</p>
           <h1>Install RAVEN<br /><span>from your browser.</span></h1>
-          <p class="lead">Plug the goggles in with USB-C, power them on, then connect.</p>
-          {#if !usb}
+          <p class="lead">Connect over USB-C and power on your goggles. RAVEN detects the model and firmware automatically.</p>
+          {#if !usb && !mock}
             <div class="msg warn">This browser has no WebUSB. Open this page in Chrome or Edge on a computer.</div>
           {:else}
             <button class="btn red big" onclick={connect} disabled={!!busy}>{busy || "Connect goggles"}</button>
           {/if}
-          <div class="check"><span>Goggles 3, stock firmware 01.00.1600</span><span>Fully stock goggles: RAVEN brings its own runtime</span><span>Try it in RAM first</span><span>Nothing is written until you choose</span></div>
-          <div class="msg support">Supported for now: fully stock goggles. tinkerglass isn't supported yet (coming later): remove it first. Other mods, loaders or modified firmware are not supported: the flasher checks and installs nothing next to them.</div>
+          <div class="check">
+            <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
+            <span>N3 Early Alpha · {models.N3.firmware} · detection only</span>
+          </div>
+          <div class="msg support">Use stock firmware. Remove tinkerglass and other mods before installing RAVEN on G3.</div>
         </div>
       </section>
 
+    {:else if screen === "pick" && st && detectionOnly && st.mode.route === "blocked"}
+      <section class="col detection enter">
+        {#if st.model === "N3"}<N3Feedback />{/if}
+        <div class="card noloader">
+          <h3>{st.model === "Unknown" ? "Model unconfirmed" : "Detection only"}</h3>
+          <p>{st.mode.reason}</p>
+          <button class="btn" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>{busy || "Check again"}</button>
+        </div>
+      </section>
     {:else if screen === "pick" && st}
       <section class="col enter">
         <div class="card dev">
@@ -214,7 +235,7 @@
               : "RAVEN brings its own small runtime: nothing else is needed. It adds one entry to the goggles: ANALOG in Select Aircraft."}</span>
           </div>
           {#if st.mode.note}<div class="msg">{st.mode.note}</div>{/if}
-          <div class="msg warn">Don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. RAVEN is built for 01.00.1600 only: on any other firmware it does not work (the goggles then start stock). Remove RAVEN first if you must change firmware.</div>
+          <div class="msg warn">Don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. G3 support requires {models.G3.firmware}. Remove RAVEN first if you must change firmware.</div>
           {#if blocked}<div class="msg warn">{blocked}</div>{/if}
         {/if}
         {#if st.ram}
@@ -240,7 +261,7 @@
               {/each}
             </select>
           {:else}
-            <div class="row empty">{builds.some((b) => b.standalone) ? "Only test builds are available." : "No standalone builds published yet."}</div>
+            <div class="row empty">{matching.length ? "Only test builds are available." : "No compatible builds for this model and firmware."}</div>
           {/if}
         </div>
         {#if sel}<p class="notes">{#each sel.notes.split("\n") as n}<span>{n}</span>{/each}</p>{/if}
@@ -275,7 +296,7 @@
             <h1>{run.ok ? (run.remove ? "RAVEN removed" : run.target === "ram" ? `${run.build?.title} runs from RAM` : `${run.build?.title} is installed`)
               : run.rolledBack ? "Health check failed: your previous version is back" : "That did not work"}</h1>
             <p>{run.ok ? (run.remove ? "The stock UI is running. Restart the goggles once (off and on) to finish: that also returns the radio fully to stock." : run.target === "ram" ? "Try it now: Select Aircraft → ANALOG. A reboot brings back what you had."
-              : `${st?.bootStart ? "Starts at every boot. " : ""}In the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: RAVEN only works on 01.00.1600.`)
+              : `${st?.bootStart ? "Starts at every boot. " : ""}In the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
               : run.error ?? ""}</p>
           </div>
         {/if}
@@ -326,6 +347,7 @@
   .noloader h3{font-size:19px;color:var(--warn)}
   .noloader p{color:var(--muted);font-size:15px;line-height:1.55;margin:10px 0 18px}
   .noloader .btn{width:100%}
+  .detection{display:grid;gap:16px}
   .route{display:flex;flex-direction:column;gap:4px;background:rgba(16,20,25,.78);backdrop-filter:blur(14px);border:1px solid var(--line);border-left:4px solid var(--lock);border-radius:12px;padding:14px 18px;margin-bottom:16px}
   .route.alone{border-left-color:var(--red)}
   .route b{font-size:16px}

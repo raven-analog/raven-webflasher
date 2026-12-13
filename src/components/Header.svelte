@@ -4,7 +4,7 @@
 </script>
 
 <header class="top">
-  <a class="brand" href="/" onclick={(e) => go("/", e)}><img src="/raven-dark.png" alt="RAVEN — Analog G3" /></a>
+  <a class="brand" href="/" onclick={(e) => go("/", e)}><img src="/raven-dark.png" alt="RAVEN — Analog FPV for G3 and N3" /></a>
   {#if flasher}<span class="tag">Flasher</span>{/if}
   <nav>
     {#if !flasher}

@@ -4,6 +4,8 @@
   import { reveal, scrollProgress, tilt } from "../lib/motion.ts";
   import MenuDemo from "../components/MenuDemo.svelte";
   import Pipeline from "../components/Pipeline.svelte";
+  import N3Feedback from "../components/N3Feedback.svelte";
+  import { models } from "../lib/models.ts";
 
   const steps = [
     { t: "Plug in", d: "Connect the goggles to a computer with a USB-C cable and power them on." },
@@ -11,10 +13,10 @@
     { t: "Try or install", d: "Try it in RAM, or install it so it starts at every boot. Update later with one click." },
   ];
   const faq = [
-    { q: "Which goggles and firmware?", a: "DJI Goggles 3 on stock firmware 01.00.1600. The flasher checks the firmware before it installs anything." },
+    { q: "Which goggles and firmware?", a: `G3 Beta supports stock firmware ${models.G3.firmware}. N3 Early Alpha is being tested on ${models.N3.firmware}. The flasher detects both models and currently offers installation on G3 only.` },
     { q: "Which setups are supported?", a: "For now only fully stock goggles. tinkerglass isn't supported yet: adding RAVEN to tinkerglass is coming later. Until then, remove tinkerglass before you install RAVEN. Other mods, mod loaders or modified firmware are not supported: the flasher looks for them and installs nothing next to them." },
     { q: "How do I remove RAVEN?", a: "Open the flasher, connect the goggles and click Remove RAVEN (under On the goggles). Then restart the goggles once (off and on): they are fully stock again. Your saved channels stay on the goggles in case you install RAVEN again." },
-    { q: "Can I update the DJI firmware?", a: "No: don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. RAVEN only works on 01.00.1600; after a firmware change it no longer starts (the goggles start stock). Remove RAVEN first if you must change firmware." },
+    { q: "Can I update the DJI firmware?", a: "Remove RAVEN before changing DJI firmware. Each model needs a specific firmware version. Check compatibility before updating." },
     { q: "What do I need on the goggles first?", a: "Nothing. RAVEN brings its own small runtime and turns on ADB itself. If tinkerglass or another mod is installed, the flasher says so and installs nothing until it is removed." },
     { q: "Does it change the goggles' system?", a: "No. RAVEN never writes the system partition. It installs in its own folder, adds one entry (ANALOG in Select Aircraft), and a failed start rolls back by itself. Hold BACK while powering on to skip it for one boot." },
     { q: "Windows: \"Unable to claim interface\"?", a: "The goggles' service interface still has the libusb-win32 driver (installed by DJI Assistant or an earlier Zadig use), and Chrome and Edge can only open WinUSB. Fix it once with Zadig (zadig.akeo.ie): Options → List All Devices, pick \"BULK Interface (Interface 4)\" (USB ID 2CA3 0020 04), choose WinUSB, click Replace Driver. Unplug the goggles, plug them in and connect again. DJI Assistant may need its own driver back later: put Interface 4 back to libusb-win32 in Zadig." },
@@ -36,10 +38,13 @@
   <div class="shade" aria-hidden="true"></div>
   <div class="wrap hero-in">
     <div class="copy">
-      <img class="logo up" style="--d:0ms" src="/raven-logo-hero.png" alt="RAVEN — Analog G3" width="560" height="146" />
-      <h1 class="up" style="--d:120ms">Analog FPV,<br /><span>inside</span> <i>your Goggles&nbsp;3.</i></h1>
-      <p class="lead up" style="--d:220ms">Four antennas fused into one picture. No module, no extra hardware. Install from your browser, try it in RAM, keep it when you like it.</p>
-      <div class="chips up" style="--d:300ms"><span><b>4×</b> QuadFusion</span><span>60 fields/s</span><span>5.8 GHz · 7 bands</span></div>
+      <img class="logo up" style="--d:0ms" src="/raven-logo-hero.png" alt="RAVEN" width="560" height="146" />
+      <h1 class="up" style="--d:120ms">Analog FPV,<br /><span>inside</span> <i>your goggles.</i></h1>
+      <p class="lead up" style="--d:220ms">Receive 5.8 GHz analog video with the radio already in your goggles. The flasher detects your model and firmware over USB.</p>
+      <div class="chips up" style="--d:300ms">
+        <a href="#how"><b>G3</b> Beta</a>
+        <a class="alpha" href="#n3"><b>N3</b> Early Alpha</a>
+      </div>
       <div class="ctas up" style="--d:380ms">
         {#if canFlash}
           <a class="btn red" href="/flasher" onclick={(e) => go("/flasher", e)}>Open the flasher</a>
@@ -59,6 +64,8 @@
   </div>
 </section>
 
+<div id="n3" class="wrap"><N3Feedback /></div>
+
 <section id="features" class="wrap sec demo-sec">
   <h2 use:reveal>See it in the goggles</h2>
   <div use:reveal={100}><MenuDemo /></div>
@@ -74,13 +81,13 @@
 </section>
 
 <section class="wrap sec inside">
-  <h2 use:reveal>From four antennas to your eyes</h2>
+  <h2 use:reveal>Inside the Goggles 3 receiver</h2>
   <p class="sub" use:reveal={80}>Two chips that are already in your goggles do all the work. No extra hardware, no frame copies.</p>
   <Pipeline />
 </section>
 
 <section id="how" class="wrap sec">
-  <h2 use:reveal>How it works</h2>
+  <h2 use:reveal>How to install on Goggles 3</h2>
   <ol class="steps">
     {#each steps as s, i}
       <li use:reveal={i * 110}><b>{i + 1}</b><div><h3>{s.t}</h3><p>{s.d}</p></div></li>
@@ -89,7 +96,7 @@
   <div class="need card" use:reveal>
     <h3>You need</h3>
     <ul>
-      <li>DJI Goggles 3, stock firmware 01.00.1600 (don't update it)</li>
+      <li>DJI Goggles 3, stock firmware {models.G3.firmware}</li>
       <li>No other mods (tinkerglass isn't supported yet, coming later)</li>
       <li>A computer with Chrome or Edge (Windows: the goggles' Interface 4 on WinUSB, see the FAQ)</li>
       <li>A USB-C cable</li>
@@ -148,8 +155,11 @@
   h1 i{font-style:normal;white-space:nowrap}
   .lead{color:#b8c0cc;font-size:clamp(16px,1.6vw,19px);line-height:1.55;max-width:520px;margin-top:18px}
   .chips{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}
-  .chips span{padding:8px 15px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.16);font-size:14px;font-weight:600;color:#e8ecf2;backdrop-filter:blur(6px)}
-  .chips b{color:#ff4040}
+  .chips a{padding:8px 15px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.16);font-size:14px;font-weight:600;color:#e8ecf2;backdrop-filter:blur(6px);text-decoration:none}
+  .chips a:hover{border-color:currentColor}
+  .chips b{color:var(--lock)}
+  .chips .alpha b{color:var(--warn)}
+  #n3{scroll-margin-top:96px;margin-top:24px}
   .ctas{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
   .note{color:var(--faint);font-size:14px;margin-top:14px}
 

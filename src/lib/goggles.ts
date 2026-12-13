@@ -5,6 +5,7 @@
 // (AGPL-3.0-or-later, Copyright Zuim and contributors), cut down to one mod: upload an extracted
 // version to /data/raven/stage, `tgd commit` from the upload, start the session in the stock UI's
 // domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
+import { compatible, identify, IDENTITY_QUERY, models, type Identity } from "./models.ts";
 import type { Bundle } from "./builds.ts";
 import { GogglesAdb, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb } from "./usb-enable.ts";
@@ -13,9 +14,7 @@ import { readPackage, type Package } from "./package.ts";
 
 export type Step = "check" | "prepare" | "upload" | "commit" | "start" | "health" | "finish";
 
-export interface GogState {
-  firmware: string;
-  firmwareOk: boolean;      // RAVEN has a receiver profile for it (01.00.1600 only, for now)
+export interface GogState extends Identity {
   permissive: boolean;
   mode: InstallMode;        // standalone, or blocked by another mod platform
   other: string | null;     // the other platform found, for the status rows
@@ -51,10 +50,17 @@ export interface Goggles {
   close(): Promise<void>;
 }
 
-export const SUPPORTED_FIRMWARE = ["01.00.1600"];
-
-/** The goggles' internal build number → the firmware version DJI shows. */
-const FIRMWARE_BY_BUILD: Record<string, string> = { "10.00.67.17": "01.00.1600" };
+function detectionOnly(id: Identity): GogState {
+  const reason = id.model === "Unknown"
+    ? "We couldn't confirm the model. Check the USB connection and try again."
+    : !id.firmwareOk ? `This build does not match the tested ${id.model} firmware (${models[id.model].firmware}).`
+    : "Your firmware matches the N3 test version. Browser-based RAM trials are not available yet.";
+  return {
+    ...id, mode: { route: "blocked", reason }, permissive: false, other: null,
+    raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: false,
+    running: false, lastBoot: null, lastCrash: null,
+  };
+}
 
 /** SELinux state for fw 01.00.1600: physical addresses of the kernel's enforce word, written only
  *  when the word reads one of these signatures (a wrong address is skipped, never written). */
@@ -141,16 +147,17 @@ export class RealGoggles implements Goggles {
 
   async state(): Promise<GogState> {
     const dev = this.need();
-    const build = (await dev.sh("getprop ro.dji.build.version")).out.trim();
-    const firmware = FIRMWARE_BY_BUILD[build] ?? (build ? `build ${build}` : "unknown");
-    const firmwareOk = SUPPORTED_FIRMWARE.includes(firmware);
+    const response = await dev.sh(IDENTITY_QUERY);
+    const id = identify(response.code === 0 ? response.out : "");
+    if (id.model !== "G3" || !id.firmwareOk) return detectionOnly(id);
+    const { firmwareOk } = id;
     const permissive = firmwareOk ? await this.makePermissive() : (await this.selinuxMode()) === "Permissive";
     const probe = parseProbe((await dev.sh(PROBE)).out);
     const mode = classify(probe);
     const s = probe.raven.status;
     const installed = !!s?.installed;
     return {
-      firmware, firmwareOk, permissive, mode,
+      ...id, permissive, mode,
       other: probe.tinkerglass.present ? `tinkerglass ${probe.tinkerglass.status?.version ?? ""}`.trim()
         : probe.tinkerglass.partial ? "tinkerglass (incomplete uninstall)"
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
@@ -218,7 +225,7 @@ export class RealGoggles implements Goggles {
     await this.requirePermissive();
     const st = await this.state();
     if (st.mode.route === "blocked") throw new Error(st.mode.reason);
-    if (!st.firmwareOk) throw new Error(`firmware ${st.firmware}: RAVEN needs ${SUPPORTED_FIRMWARE.join(" or ")}`);
+    if (!compatible(st, bundle.build)) throw new Error("This build does not match the connected goggles and firmware.");
     const ram = o.target === "ram";
 
     o.step("prepare");
@@ -307,12 +314,13 @@ export class RealGoggles implements Goggles {
 class MockGoggles implements Goggles {
   readonly mock = true;
   constructor(kind: MockKind = "clean") {
+    if (kind === "n3") this.s = detectionOnly({ model: "N3", firmware: models.N3.firmware, firmwareOk: true });
     if (kind === "installed") Object.assign(this.s, { raven: "0.2.9", dir: "v0.2.9-1a2b3c4d", bootStart: true, running: true, lastBoot: "ok" });
     if (kind === "tinkerglass") Object.assign(this.s, { other: "tinkerglass 0.3.0", mode: { route: "blocked", reason:
       "tinkerglass 0.3.0 is on these goggles (demo). tinkerglass isn't supported yet: support for adding RAVEN to tinkerglass is coming later. For now: remove tinkerglass with its own app (Uninstall), restart the goggles, then connect again." } });
   }
   private s: GogState = {
-    firmware: "01.00.1600", firmwareOk: true, permissive: true, mode: { route: "standalone" }, other: null,
+    model: "G3", firmware: models.G3.firmware, firmwareOk: true, permissive: true, mode: { route: "standalone" }, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: true, running: false, lastBoot: null, lastCrash: null,
   };
   async connect() { await wait(400); }
@@ -338,6 +346,6 @@ class MockGoggles implements Goggles {
   async close() {}
 }
 
-export type MockKind = "clean" | "installed" | "tinkerglass";
+export type MockKind = "n3" | "clean" | "installed" | "tinkerglass";
 export const makeGoggles = (mock: boolean, kind: MockKind = "clean"): Goggles =>
   (mock ? new MockGoggles(kind) : new RealGoggles());

@@ -8,7 +8,7 @@
   import { hasWebUsb, isMobile } from "./lib/env.ts";
 
   const flasher = $derived(route.path.replace(/\/+$/, "") === "/flasher");
-  $effect(() => { document.title = flasher ? "RAVEN Flasher" : "RAVEN — Analog G3"; });
+  $effect(() => { document.title = flasher ? "RAVEN Flasher" : "RAVEN — Analog FPV for G3 and N3"; });
 </script>
 
 <div class="page">
