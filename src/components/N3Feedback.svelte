@@ -5,7 +5,7 @@
 <section class="alpha" aria-label="N3 early alpha">
   <h3>Goggles N3 <span>{models.N3.stage}</span></h3>
   <p>We’re testing analog video on firmware {models.N3.firmware} in RAM. Powering off ends the session. Video may stutter or lose colour, especially with a weak signal.</p>
-  <p>The web flasher can identify your N3. It won’t install anything on it.</p>
+  <p>With ADB available, the web flasher reads your model and firmware, then disconnects. N3 installation is unavailable.</p>
   <p>Testing an N3? Tell us your firmware, whether you used PAL or NTSC, and what you saw. A short video helps.</p>
   <a href="https://github.com/raven-analog/raven/issues/new?title=N3%20video%20feedback" target="_blank" rel="noreferrer">Help us improve N3 ↗</a>
 </section>

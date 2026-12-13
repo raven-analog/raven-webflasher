@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { GogglesAdb, NoAdbError } from "../src/lib/adb.ts";
 import { RealGoggles } from "../src/lib/goggles.ts";
 import { compatible, identify, IDENTITY_QUERY } from "../src/lib/models.ts";
 
@@ -53,4 +54,38 @@ test("a stale G3 selection cannot be applied after switching to N3", async () =>
     await assert.rejects(g.run({ build: pkg }, { target, step: s => steps.push(s) }), /N3/);
     assert.deepEqual(steps, ["check"]);
   }
+});
+
+test("read-only detection always uses the picker, reads identity once and disconnects", async t => {
+  for (const raw of [g3, n3, n3.replace("29024", "99999"), ""]) {
+    const calls = [];
+    const open = t.mock.method(GogglesAdb, "open", async pick => {
+      assert.equal(pick, true);
+      return {
+        sh: async cmd => { calls.push(cmd); return { code: 0, out: raw }; },
+        close: async () => calls.push("closed"),
+      };
+    });
+    const g = new RealGoggles();
+    const st = await g.inspect();
+    assert.equal(st.model, identify(raw).model);
+    assert.equal(st.mode.route, "blocked");
+    assert.deepEqual(calls, [IDENTITY_QUERY, "closed"]);
+    await assert.rejects(g.state(), /not connected/);
+    open.mock.restore();
+  }
+});
+
+test("detection stops when ADB is absent and closes on read failure", async t => {
+  const g = new RealGoggles();
+  const open = t.mock.method(GogglesAdb, "open", async () => { throw new NoAdbError(); });
+  await assert.rejects(g.inspect(), /existing ADB/);
+  assert.equal(open.mock.callCount(), 1);
+  let closed = false;
+  open.mock.mockImplementation(async () => ({
+    sh: async () => { throw new Error("read failed"); },
+    close: async () => { closed = true; },
+  }));
+  await assert.rejects(g.inspect(), /read failed/);
+  assert.equal(closed, true);
 });

@@ -7,7 +7,7 @@
 // domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
 import { compatible, identify, IDENTITY_QUERY, models, type Identity } from "./models.ts";
 import type { Bundle } from "./builds.ts";
-import { GogglesAdb, type AdbOpts } from "./adb.ts";
+import { GogglesAdb, NoAdbError, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb } from "./usb-enable.ts";
 import { PROBE, RAVEN, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package } from "./package.ts";
@@ -41,6 +41,7 @@ export interface RunResult { ok: boolean; rolledBack: boolean; error?: string; d
 export interface Goggles {
   readonly mock: boolean;
   /** Connect over ADB; when ADB is off, turn it on over the service interface first. */
+  inspect(): Promise<GogState>;
   connect(log?: (s: string) => void): Promise<void>;
   state(): Promise<GogState>;
   run(bundle: Bundle, o: RunOpts): Promise<RunResult>;
@@ -54,6 +55,7 @@ function detectionOnly(id: Identity): GogState {
   const reason = id.model === "Unknown"
     ? "We couldn't confirm the model. Check the USB connection and try again."
     : !id.firmwareOk ? `This build does not match the tested ${id.model} firmware (${models[id.model].firmware}).`
+    : id.model === "G3" ? "G3 firmware confirmed. This read-only check has ended."
     : "Your firmware matches the N3 test version. Browser-based RAM trials are not available yet.";
   return {
     ...id, mode: { route: "blocked", reason }, permissive: false, other: null,
@@ -86,6 +88,23 @@ export class RealGoggles implements Goggles {
   private adbOpts: AdbOpts;
   private pkgs = new Map<string, Package>();
   constructor(adbOpts: AdbOpts = {}) { this.adbOpts = adbOpts; }
+
+  // A separate short-lived connection. Never fall back to service commands or installation.
+  async inspect(): Promise<GogState> {
+    try {
+      const dev = await GogglesAdb.open(true, this.adbOpts);
+      try {
+        const response = await dev.sh(IDENTITY_QUERY);
+        return detectionOnly(identify(response.code === 0 ? response.out : ""));
+      } finally {
+        await dev.close();
+      }
+    } catch (e) {
+      if (e instanceof NoAdbError)
+        throw new Error("No ADB device selected. Detection requires an existing ADB connection.");
+      throw e;
+    }
+  }
 
   private async open() {
     await this.dev?.close();
@@ -323,6 +342,10 @@ class MockGoggles implements Goggles {
     model: "G3", firmware: models.G3.firmware, firmwareOk: true, permissive: true, mode: { route: "standalone" }, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: true, running: false, lastBoot: null, lastCrash: null,
   };
+  async inspect() {
+    const { model, firmware, firmwareOk } = this.s;
+    return detectionOnly({ model, firmware, firmwareOk });
+  }
   async connect() { await wait(400); }
   async state() { await wait(150); return structuredClone(this.s); }
   async run(bundle: Bundle, o: RunOpts): Promise<RunResult> {

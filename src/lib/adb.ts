@@ -28,8 +28,9 @@ export class GogglesAdb {
 
   /** A goggles already allowed for this site (no click), or the browser's picker. */
   static async open(pick: boolean, o: AdbOpts = {}): Promise<GogglesAdb> {
-    let d: AdbDaemonWebUsbDevice | undefined = (await manager(o).getDevices({ filters: [...FILTERS] }))[0];
-    if (!d && pick) d = await manager(o).requestDevice({ filters: [...FILTERS] });
+    const usb = manager(o);
+    const d = pick ? await usb.requestDevice({ filters: [...FILTERS] })
+      : (await usb.getDevices({ filters: [...FILTERS] }))[0];
     if (!d) throw new NoAdbError("No goggles with ADB found. Click “Connect goggles” again.");
     let conn;
     try { conn = await d.connect(); } catch (e) {

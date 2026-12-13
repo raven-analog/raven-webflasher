@@ -33,7 +33,8 @@
   // only builds with a standalone package (RAVEN with its own runtime) can be installed here
   const matching = $derived(builds.filter((b) => st && compatible(st, b)));
   const visible = $derived(matching.filter((b) => showTest || b.channel !== "test"));
-  const detectionOnly = $derived(st && (st.model !== "G3" || !st.firmwareOk));
+  let inspected = $state(false);
+  const detectionOnly = $derived(st && (inspected || st.model !== "G3" || !st.firmwareOk));
   const sel = $derived(visible.find((b) => b.id === selId) ?? null);
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
@@ -69,6 +70,12 @@
     ensureSelection();
   }
 
+  const inspect = () => guard("Reading model and firmware...", async () => {
+    st = await gog.inspect();
+    inspected = true;
+    screen = "pick";
+  });
+  const back = () => { st = null; inspected = false; error = ""; screen = "connect"; };
   const connect = () => guard("Connecting…", async () => { await gog.connect((s) => (busy = s)); await refresh(); screen = "pick"; });
 
   async function start(target: "ram" | "vendor") {
@@ -191,11 +198,14 @@
         <div class="copy">
           <p class="kicker">RAVEN Flasher</p>
           <h1>Install RAVEN<br /><span>from your browser.</span></h1>
-          <p class="lead">Connect over USB-C and power on your goggles. RAVEN detects the model and firmware automatically.</p>
+          <p class="lead">Connect over USB-C and power on your goggles. Check the model and firmware over an existing ADB connection. This check needs no root access.</p>
           {#if !usb && !mock}
             <div class="msg warn">This browser has no WebUSB. Open this page in Chrome or Edge on a computer.</div>
           {:else}
-            <button class="btn red big" onclick={connect} disabled={!!busy}>{busy || "Connect goggles"}</button>
+            <div class="connect-actions">
+              <button class="btn red big" onclick={inspect} disabled={!!busy}>{busy || "Detect goggles"}</button>
+              <button class="btn" onclick={connect} disabled={!!busy}>Connect G3 only</button>
+            </div>
           {/if}
           <div class="check">
             <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
@@ -211,7 +221,11 @@
         <div class="card noloader">
           <h3>{st.model === "Unknown" ? "Model unconfirmed" : "Detection only"}</h3>
           <p>{st.mode.reason}</p>
+          {#if inspected}
+            <button class="btn" onclick={back}>Back to connection</button>
+          {:else}
           <button class="btn" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>{busy || "Check again"}</button>
+          {/if}
         </div>
       </section>
     {:else if screen === "pick" && st}
@@ -333,6 +347,7 @@
 </div>
 
 <style>
+  .connect-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
   .flasher{position:relative;padding-bottom:64px;isolation:isolate}
   .backdrop{position:fixed;inset:0;z-index:-1;background:url(/feed.webp) center/cover;filter:blur(18px) brightness(.32) saturate(1.2);transform:scale(1.08)}
   .backdrop:after{content:"";position:absolute;inset:0;background:radial-gradient(800px 420px at 18% 20%,rgba(237,1,1,.16),transparent 70%),linear-gradient(180deg,rgba(7,9,12,.35),rgba(7,9,12,.85))}

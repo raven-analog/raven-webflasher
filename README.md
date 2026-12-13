@@ -1,5 +1,9 @@
 # RAVEN Web Flasher
 
+**Detect goggles** reads the model and firmware over an existing ADB connection, then
+disconnects. It requires no root access. G3 and N3 use the same read-only check.
+N3 Early Alpha is detection only. The separate **Connect G3 only** flow is for G3.
+
 Web flasher for DJI Goggles 3 (G3 Beta): pick a RAVEN build, try it in RAM, install it so it starts at every
 boot, update to a newer one. Runs in Chrome or Edge over WebUSB, nothing to install on the PC.
 
