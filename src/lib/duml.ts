@@ -113,7 +113,13 @@ export function enablePlan(adbCmd = 0x64): { handshake: Uint8Array[]; enable: Ui
 // What follows switches ADB on until the next restart: the standard root-adb and USB-gadget
 // reconfigure OpenDJI's staged boot-adb.sh performs, inlined so nothing is written to the goggles.
 // (That script's exact bytes were not byte-verified here; the vector and reply codes were.)
-const N3_ADB = "foo;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
+// `setenforce 0` runs first, while this command is still inside the export's root shell: on the N3
+// that shell is uid 0 in u:r:dji_services:s0, the one domain the stock policy lets call setenforce
+// (the wms factory event does the same system("setenforce 0") from it; a later u:r:su:s0 adb shell
+// is denied it). The G3 route has no equivalent and makes SELinux permissive by other means
+// (goggles.ts makePermissive). Reported by LAP87/OpenDJI findings for N3 fw 0900; not yet verified
+// on Recked hardware. Without it the returning adb session is enforcing and the installer blocks.
+const N3_ADB = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
 
 /** The N3 route: `probe` only asks whether the export answers (it did, and found nothing: e8;
  *  later N3 firmware has it refuse this string), `enable` has it switch ADB on. Payload

@@ -186,3 +186,49 @@ test("connect: an allowed goggles needs no picker; otherwise the G3 route, or th
   assert.equal(seen.route, "G3");
   assert.ok(calls.includes("sending the ADB enable…"));
 });
+
+// ---- state(): making SELinux permissive is per model (N3 via the enable's setenforce, G3 via devmem) ----
+
+// A scripted ADB shell: identity, getenforce, devmem and the install-mode PROBE, by command.
+const scripted = (model, enforce, calls, devmemSig = null) => {
+  const id = model === "N3" ? "e3t_zv300\ne3t_zv300\n29024\n\n" : "e3t_zv902\ne3t_zv902\n38460\n10.00.67.17\n";
+  const probe = "@@RAVEN_OFF\n@@TG_OFF\n@@USB\nnormal\n\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n\n@@END";
+  return {
+    sh: async (cmd) => {
+      calls.push(cmd);
+      if (cmd.includes("ro.product.name")) return { code: 0, out: id };
+      if (cmd.includes("getenforce")) return { code: 0, out: enforce };
+      if (cmd.includes("devmem")) return { code: 0, out: devmemSig ?? "0x00000000" };
+      if (cmd.includes("@@END")) return { code: 0, out: probe };
+      return { code: 0, out: "" };
+    },
+    close: async () => calls.push("closed"),
+  };
+};
+const stateOf = async (t, model, enforce, devmemSig = null) => {
+  const calls = [];
+  t.mock.method(GogglesAdb, "allowed", async () => scripted(model, enforce, calls, devmemSig));
+  const g = new RealGoggles({});
+  await run(t, g.connect());
+  return { st: await run(t, g.state()), calls };
+};
+
+test("N3: SELinux read back from the enable's setenforce, the G3 devmem trick is never run", async t => {
+  // permissive after the enable ran `setenforce 0` in the dji_services RCE: the build picker opens
+  const ok = await stateOf(t, "N3", "Permissive");
+  assert.equal(ok.st.model, "N3");
+  assert.equal(ok.st.permissive, true);
+  assert.equal(ok.st.mode.route, "standalone");
+  assert.ok(!ok.calls.some((c) => c.includes("devmem")), "no G3 devmem poke on an N3");
+
+  // still enforcing (e.g. ADB was already on, our enable never ran): honest block, still no devmem
+  const no = await stateOf(t, "N3", "Enforcing");
+  assert.equal(no.st.permissive, false);
+  assert.ok(!no.calls.some((c) => c.includes("devmem")));
+});
+
+test("G3: the kernel enforce-word devmem path is still used", async t => {
+  const g3 = await stateOf(t, "G3", "Enforcing", "0x01000100");
+  assert.equal(g3.st.model, "G3");
+  assert.ok(g3.calls.some((c) => c.includes("devmem")), "G3 still pokes the enforce word");
+});

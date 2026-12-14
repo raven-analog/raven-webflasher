@@ -7,7 +7,7 @@ import { clientString, fakeGoggles, fails, n3Goggles, run } from "./lane-fake.mj
 
 const HANDSHAKE = enablePlan().handshake.length;
 const MODULES = [0x1f, 0x5c, 0x9c, 0x9c, ...Array(24).fill(0xbc)];   // who the handshake talks to
-const N3_ENABLE = "foo;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
+const N3_ENABLE = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
 const G3 = { name: "zv902 gl Ver.04", firmware: "01.00.1600" };
 const enable = (g, route, log = () => {}) => enableAdb(log, { device: g.d, usb: g.usb, route });
 

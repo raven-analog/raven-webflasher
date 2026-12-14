@@ -182,7 +182,11 @@ export class RealGoggles implements Goggles {
     const id = identify(response.code === 0 ? response.out : "");
     if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
-    const permissive = firmwareOk ? await this.makePermissive() : (await this.selinuxMode()) === "Permissive";
+    // The G3's adb-root shell cannot setenforce, so makePermissive pokes the kernel enforce word
+    // (fw 01.00.1600 addresses only). The N3 has no such addresses here and does not need them:
+    // its enable already ran `setenforce 0` inside the dji_services RCE (duml.ts), so just read
+    // back the mode. Running the G3 devmem probe on an N3 would read unrelated physical addresses.
+    const permissive = id.model === "G3" ? await this.makePermissive() : (await this.selinuxMode()) === "Permissive";
     const probe = parseProbe((await dev.sh(PROBE)).out);
     const mode = classify(probe);
     const s = probe.raven.status;
