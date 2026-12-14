@@ -40,7 +40,7 @@
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
     : detectionOnly ? "No installation available for this device."
-    : !st.permissive ? "SELinux stayed enforcing: reconnect, or restart the goggles and connect again"
+    : !st.permissive ? "SELinux compatibility has not been verified. Installation is blocked. Reconnect or restart the goggles and check again."
     : "");
 
   function isOn(b: Build) { return !!st?.raven && st.raven === b.mod_version; }
