@@ -97,8 +97,10 @@ export interface N3ServiceResult {
 
 /** Run one shell command as uid 0 in u:r:dji_services:s0 over the log-export lane of an
  *  already-connected device. ADB and its USB configuration stay untouched; the lane returns only a
- *  status byte (0x00 = accepted), so the caller verifies the effect over ADB. This is the write
- *  side of the N3 two-domain install (vendor.ts): the /vendor writes su:s0 is denied run here. */
+ *  status byte for whether the export processed the client string (0xe8 or 0x00 = processed — the
+ *  "foo" grep matched nothing, so our command ran), not the command's own exit, so the caller
+ *  verifies the effect over ADB. This is the write side of the N3 two-domain install (vendor.ts):
+ *  the /vendor writes su:s0 is denied run here. */
 export async function runN3ServiceCommand(device: USBDevice, command: string): Promise<N3ServiceResult> {
   await device.open();
   if (!device.configuration) await device.selectConfiguration(1);
@@ -115,7 +117,9 @@ export async function runN3ServiceCommand(device: USBDevice, command: string): P
     const reply = (await answer(read, 1500, 0x19, 0x31).catch(() => undefined))?.[0];
     if (reply === undefined) return { reply: null, error: "The N3 service command did not answer." };
     if (reply === 0xd7) return { reply, error: "The N3 log export is busy." };
-    if (reply !== 0x00) return { reply, error: `The N3 service command was refused (answer ${hex(reply)}).` };
+    // 0xe8 and 0x00 both mean the export processed the request (same as the ADB-enable probe in
+    // n3() above); anything else is a genuine refusal.
+    if (reply !== 0xe8 && reply !== 0x00) return { reply, error: `The N3 service command was refused (answer ${hex(reply)}).` };
     return { reply };
   } catch (e) {
     return { reply: null, error: e instanceof Error ? e.message : String(e) };

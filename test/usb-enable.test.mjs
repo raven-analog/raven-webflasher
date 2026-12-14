@@ -34,12 +34,23 @@ test("existing N3 ADB runs a command in dji_services over the service lane only"
   assert.ok(!clientString(g.sent[0]).includes("setenforce"), "SELinux is not toggled");
 });
 
+test("N3 service command treats a processed reply (0xe8 or 0x00) as success", async t => {
+  // 0xe8 is what the real N3 log export returns once it has run the client string and the "foo"
+  // grep matched nothing (same code the ADB-enable probe accepts); 0x00 is the other processed code.
+  for (const reply of [0xe8, 0x00]) {
+    const g = fakeGoggles({ adb: true, onEnable: (f, answer) => answer(Uint8Array.of(reply)) });
+    const result = await run(t, runN3ServiceCommand(g.d, "true"));
+    assert.deepEqual(result, { reply });
+    assert.equal(result.error, undefined);
+  }
+});
+
 test("N3 service command reports missing, busy and refused routes", async t => {
   const missing = fakeGoggles({ adb: true });
   missing.d.configurations[0].interfaces = missing.d.configurations[0].interfaces.filter(i => i.interfaceNumber !== 4);
   assert.match((await runN3ServiceCommand(missing.d, "true")).error, /service interface is not present/);
 
-  for (const [reply, message] of [[0xd7, /busy/], [0xe8, /refused \(answer e8\)/]]) {
+  for (const [reply, message] of [[0xd7, /busy/], [0xe0, /refused \(answer e0\)/]]) {
     const g = fakeGoggles({ adb: true, onEnable: (f, answer) => answer(Uint8Array.of(reply)) });
     const result = await run(t, runN3ServiceCommand(g.d, "true"));
     assert.equal(result.reply, reply);

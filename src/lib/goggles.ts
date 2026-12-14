@@ -184,7 +184,7 @@ export class RealGoggles implements Goggles {
     const usb = this.need().usb;
     if (!usb) throw new Error("The N3 service lane is not available: reconnect the goggles over USB and try again.");
     const r = await this.n3Service(usb, cmd);
-    if (r.reply !== 0x00) throw new Error(r.error ?? "The N3 service command was refused.");
+    if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
   }
 
   /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
