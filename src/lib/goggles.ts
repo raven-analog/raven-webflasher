@@ -78,6 +78,9 @@ const SELINUX = { addrs: ["0x17b6648", "0x17e6888"], sigs: ["0x01000100", "0x010
 /** tinkerglass' contract: health_check_s 35, plus the stock UI's settle time and margin. */
 const HEALTH_TIMEOUT_MS = 90_000;
 const START_GRACE_MS = 5000;
+// The N3 session is launched over the one-shot service lane, not a persistent shell, so it can take
+// longer to appear in `tgd status`; don't give up before this.
+const N3_START_GRACE_MS = 20_000;
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -307,7 +310,7 @@ export class RealGoggles implements Goggles {
     await this.tgd("start --detach", `runcon ${RAVEN.sessionDomain} ${RAVEN.tgd}`);
   }
 
-  private async waitHealthy(log: (s: string) => void): Promise<TgdStatus | null> {
+  private async waitHealthy(log: (s: string) => void, graceMs: number = START_GRACE_MS): Promise<TgdStatus | null> {
     const t0 = Date.now();
     let last: TgdStatus | null = null, seen = false, told = false;
     while (Date.now() - t0 < HEALTH_TIMEOUT_MS) {
@@ -320,7 +323,7 @@ export class RealGoggles implements Goggles {
           told = true;
           log("the modded UI is up; tgd checks its health 35 s after it started…");
         }
-      } else if (seen || Date.now() - t0 >= START_GRACE_MS) return last;
+      } else if (seen || Date.now() - t0 >= graceMs) return last;
     }
     return last;
   }
@@ -365,10 +368,12 @@ export class RealGoggles implements Goggles {
 
       o.step("start");
       log("starting RAVEN…");
-      await this.service(`${RAVEN.tgd} start --detach`);
+      // Launched over the one-shot log-export shell, which exits as soon as it replies: detach into
+      // its own session (setsid) and background it so the session is not reaped with that shell.
+      await this.service(`setsid ${RAVEN.tgd} start --detach </dev/null >/dev/null 2>&1 &`);
 
       o.step("health");
-      const after = await this.waitHealthy(log);
+      const after = await this.waitHealthy(log, N3_START_GRACE_MS);
 
       if (healthy(after)) {
         o.step("finish");
@@ -380,6 +385,12 @@ export class RealGoggles implements Goggles {
 
       const error = notHealthy(before, after);
       log(error);
+      // N3 bring-up diagnostics: what did tgd actually report, so we can tell a session that never
+      // started from one that started but is not (yet) healthy.
+      log(`tgd reports: running=${!!after?.session?.running}, health="${after?.session?.info ?? "none"}"` +
+        `${after?.index_error ? `, index_error=${after.index_error}` : ""}${after?.last_crash ? `, last_crash=${after.last_crash}` : ""}`);
+      const dump = await this.need().sh(`${RAVEN.tgd} status 2>&1`).catch(() => null);
+      if (dump?.out?.trim()) log(`tgd status: ${dump.out.trim().slice(-700)}`);
       let rolledBack = false;
       if (previous && !ram) {
         log(`rolling back to ${previous}…`);
