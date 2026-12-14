@@ -94,7 +94,9 @@ const N3_START_GRACE_MS = 20_000;
 // this device and we say so rather than guess.
 const SVC_DIRS = ["/data/dji", "/data/raven/stage", "/cache/upgrade_test"];
 const SVC_OUT_NAME = ".raven_svc.out";
+const SVC_ERR_NAME = ".raven_svc.err";
 const SVC_RC_NAME = ".raven_svc.rc";
+const SVC_BEGIN_NAME = ".raven_svc.begin";
 const SVC_PROBE_NAME = ".raven_svc.wt";
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -233,9 +235,13 @@ export class RealGoggles implements Goggles {
   private async serviceRun(cmd: string, log: (s: string) => void): Promise<{ rc: number; out: string }> {
     const dev = this.need();
     const base = await this.serviceBase(log);
-    const outPath = `${base}/${SVC_OUT_NAME}`, rcPath = `${base}/${SVC_RC_NAME}`;
-    await dev.sh(`rm -f ${outPath} ${rcPath}`);
-    await this.service(`{ ${cmd} ; } >${outPath} 2>&1; echo $? >${rcPath}`);
+    const beginPath = `${base}/${SVC_BEGIN_NAME}`, outPath = `${base}/${SVC_OUT_NAME}`;
+    const errPath = `${base}/${SVC_ERR_NAME}`, rcPath = `${base}/${SVC_RC_NAME}`;
+    await dev.sh(`rm -f ${beginPath} ${outPath} ${errPath} ${rcPath}`);
+    // Only constructs the lane is known to run: a `begin` marker, then the command with separate
+    // stdout/stderr redirects, then `$?` — no brace group and no `2>&1` dup (the two things our
+    // failing commit string used that the working ADB-enable and probe strings never did).
+    await this.service(`echo 1 >${beginPath}; ${cmd} >${outPath} 2>${errPath}; echo $? >${rcPath}`);
     let rc: number | null = null;
     for (let i = 0; i < 6 && rc === null; i++) {
       const v = (await dev.sh(`cat ${rcPath} 2>/dev/null`)).out.trim();
@@ -243,10 +249,16 @@ export class RealGoggles implements Goggles {
       else await wait(300);
     }
     const out = (await dev.sh(`cat ${outPath} 2>/dev/null`)).out;
-    if (rc === null) throw new Error(
-      `the N3 service command gave no exit code — the lane processed the request but ${rcPath} was ` +
-      `not written (the command did not run, or exited before the redirect). Output: ${out.trim().slice(-300) || "(none)"}`);
-    return { rc, out };
+    const err = (await dev.sh(`cat ${errPath} 2>/dev/null`)).out;
+    if (rc === null) {
+      const began = (await dev.sh(`cat ${beginPath} 2>/dev/null`)).out.trim() === "1";
+      const detail = began
+        ? "the command started but never finished — it hung or killed the lane shell before its exit code"
+        : "the lane did not run the command at all (the injected string was not executed as written)";
+      const tail = (err.trim() || out.trim()).slice(-300);
+      throw new Error(`the N3 service command gave no exit code — ${detail}. Output: ${tail || "(none)"}`);
+    }
+    return { rc, out: out.trim() ? out : err };   // tgd prints its JSON to stdout; fall back to stderr
   }
 
   /** A staged/installed tgd command over the service lane, verified like `this.tgd()` on the G3:

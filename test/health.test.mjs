@@ -41,7 +41,7 @@ test("only a healthy session advances to finish and arms boot", async () => {
 
 // N3: SELinux stays Enforcing, so the /vendor writes run over the dji_services service lane
 // (g.service), bracketed by a su:s0 remount of /vendor (g.remount). The two-domain install.
-async function installN3(after, { before, target = "vendor", roOk = true, laneWritable = true,
+async function installN3(after, { before, target = "vendor", roOk = true, laneWritable = true, began = false,
   commit = { rc: 0, out: '{"ok":true,"dir":"test"}' } } = {}) {
   const g = new RealGoggles();
   const steps = [], events = [], logs = [];
@@ -55,6 +55,7 @@ async function installN3(after, { before, target = "vendor", roOk = true, laneWr
   g.need = () => ({ usb: {}, sh: async (cmd = "") => {
     const c = cmd.trim();
     if (/^cat /.test(c) && /\.raven_svc\.wt/.test(c)) return { code: 0, out: laneWritable && /\/data\/dji\//.test(c) ? "4321\n" : "" };
+    if (/^cat /.test(c) && /\.raven_svc\.begin/.test(c)) return { code: 0, out: began ? "1\n" : "" };
     if (/^cat /.test(c) && /\.raven_svc\.rc/.test(c)) return { code: 0, out: String(commit.rc) + "\n" };
     if (/^cat /.test(c) && /\.raven_svc\.out/.test(c)) return { code: 0, out: commit.out };
     return { code: 0, out: "" };
@@ -104,11 +105,19 @@ test("N3 commit failure surfaces tgd's own error and closes /vendor, instead of 
   assert.equal(events.at(-1), "remount:ro", "/vendor is still closed read-only after a failed commit");
 });
 
-test("N3 commit that processed but wrote no exit code is treated as not having run", async () => {
+test("N3 commit that processed but wrote no exit code, and never began, reads as not run", async () => {
   const { thrown } = await installN3({ session: { running: true, info: "healthy=1" } },
-    { commit: { rc: "", out: "" } });   // sentinel never written: lane processed, command did not run
+    { commit: { rc: "", out: "" } });   // no begin marker: the lane did not run the string as written
   assert.match(thrown.message, /no exit code/);
+  assert.match(thrown.message, /did not run the command at all/);
   assert.match(thrown.message, /tgd commit/);
+});
+
+test("N3 commit that began but wrote no exit code reads as hung/killed mid-command", async () => {
+  const { thrown } = await installN3({ session: { running: true, info: "healthy=1" } },
+    { began: true, commit: { rc: "", out: "" } });
+  assert.match(thrown.message, /no exit code/);
+  assert.match(thrown.message, /started but never finished/);
 });
 
 test("N3 writes the result sentinel to a dir the service lane can actually write", async () => {
