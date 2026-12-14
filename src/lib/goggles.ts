@@ -17,8 +17,8 @@ import { remountVendor, type MountMode } from "./vendor.ts";
 export type Step = "check" | "prepare" | "upload" | "commit" | "start" | "health" | "finish";
 
 export interface GogState extends Identity {
-  permissive: boolean;      // G3: SELinux made permissive for the install. N3: always false — it
-                            // installs under Enforcing through the two-domain route (vendor.ts).
+  permissive: boolean;      // observed/prepared while reading state (G3). N3 preparation is delayed
+                            // until a mutating operation, so merely connecting stays read-only.
   ready: boolean;           // the install may proceed (G3: permissive; N3: root ADB + service lane)
   readyReason?: string;     // when !ready, why, for the UI; undefined when ready
   selinux?: SelinuxCheck;   // latest readback, including failed queries
@@ -71,9 +71,11 @@ function detectionOnly(id: Identity): GogState {
   };
 }
 
-/** SELinux state for fw 01.00.1600: physical addresses of the kernel's enforce word, written only
- *  when the word reads one of these signatures (a wrong address is skipped, never written). */
+/** SELinux state shared by the standalone runtime and host: physical addresses of the kernel's
+ *  enforce word, written only when the word reads one of these signatures. A wrong address is
+ *  skipped, never written. Both addresses are tried on supported G3 and N3 firmware. */
 const SELINUX = { addrs: ["0x17b6648", "0x17e6888"], sigs: ["0x01000100", "0x01000000"], enforceOffset: 1 };
+const SELINUX_PERMISSIVE_WORD = "0x01000000";
 
 /** tinkerglass' contract: health_check_s 35, plus the stock UI's settle time and margin. */
 const HEALTH_TIMEOUT_MS = 90_000;
@@ -189,6 +191,23 @@ export class RealGoggles implements Goggles {
     if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
   }
 
+  /** Run a short command in dji_services and recover its stdout/stderr through unique files in
+   *  /data/dji. The service lane itself returns only "processed", never command output or status.
+   *  Unique names make a command that did not run indistinguishable from neither a stale success
+   *  nor a previous probe; the ADB shell only reads and removes the result files. */
+  private async serviceCapture(cmd: string): Promise<{ out: string; err: string }> {
+    const token = Math.random().toString(36).slice(2, 9);
+    const stem = `/data/dji/.rd${token}`;
+    await this.service(`${cmd} >${stem}o 2>${stem}e`);
+    const mark = "@@RAVEN_STDERR@@";
+    const r = await this.need().sh(`cat ${stem}o 2>/dev/null; printf '\\n${mark}\\n'; ` +
+      `cat ${stem}e 2>/dev/null; rm -f ${stem}o ${stem}e`);
+    const split = r.out.indexOf(`\n${mark}\n`);
+    return split < 0 ? { out: r.out.trim(), err: "result marker missing" } : {
+      out: r.out.slice(0, split).trim(), err: r.out.slice(split + mark.length + 2).trim(),
+    };
+  }
+
   /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
   private tryRemount(mode: MountMode) {
     return remountVendor((cmd) => this.need().sh(cmd), mode);
@@ -209,16 +228,47 @@ export class RealGoggles implements Goggles {
     if (!r.ok) log(`WARNING: /vendor is still ${r.observed} and should be read-only — reboot the goggles to restore it (${r.out || "no mount output"}).`);
   }
 
-  /** Permissive until the next reboot (installing needs it); fw 01.00.1600 only. G3 route. */
+  /** Make SELinux permissive until the next reboot through the signature-guarded /dev/mem route
+   *  shared with tgd boot. The 32-bit word is read back after the byte write: getenforce alone is
+   *  not a valid verifier on the N3 because u:r:su:s0 may be denied that query. */
   private async makePermissive(): Promise<boolean> {
     if ((await this.selinuxMode()) === "Permissive") return true;
     const dev = this.need();
     for (const a of SELINUX.addrs) {
       const v = (await dev.sh(`busybox devmem ${a} 32 2>&1`)).out.trim().toLowerCase();
       if (!SELINUX.sigs.includes(v)) continue;
+      if (v === SELINUX_PERMISSIVE_WORD) return true;
       const target = "0x" + (parseInt(a, 16) + SELINUX.enforceOffset).toString(16);
       await dev.sh(`busybox devmem ${target} 8 0x00`);
-      for (let i = 0; i < 10; i++) { if ((await this.selinuxMode()) === "Permissive") return true; await wait(300); }
+      for (let i = 0; i < 10; i++) {
+        const word = (await dev.sh(`busybox devmem ${a} 32 2>&1`)).out.trim().toLowerCase();
+        if (word === SELINUX_PERMISSIVE_WORD || (await this.selinuxMode()) === "Permissive") return true;
+        await wait(300);
+      }
+    }
+    return false;
+  }
+
+  /** N3 variant of the guarded devmem route. tgd boot performs this mapping in dji_services; the
+   *  hardware run proved the su:s0 ADB domain cannot perform the same probe. Read and write in
+   *  dji_services, carry only the output back through /data/dji, and require an exact word readback. */
+  private async makeN3Permissive(log: (s: string) => void = () => {}): Promise<boolean> {
+    for (const a of SELINUX.addrs) {
+      const read = await this.serviceCapture(`busybox devmem ${a} 32`);
+      const word = read.out.trim().toLowerCase();
+      if (!SELINUX.sigs.includes(word)) {
+        log(`N3 SELinux probe ${a}: ${read.err || read.out || "no output"}`);
+        continue;
+      }
+      if (word === SELINUX_PERMISSIVE_WORD) return true;
+      const target = "0x" + (parseInt(a, 16) + SELINUX.enforceOffset).toString(16);
+      await this.service(`busybox devmem ${target} 8 0x00`);
+      for (let i = 0; i < 10; i++) {
+        const verify = await this.serviceCapture(`busybox devmem ${a} 32`);
+        if (verify.out.trim().toLowerCase() === SELINUX_PERMISSIVE_WORD) return true;
+        if (i === 9) log(`N3 SELinux readback ${a}: ${verify.err || verify.out || "no output"}`);
+        else await wait(300);
+      }
     }
     return false;
   }
@@ -229,10 +279,9 @@ export class RealGoggles implements Goggles {
     const id = identify(response.code === 0 ? response.out : "");
     if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
-    // The G3 is made permissive for the install. The N3 cannot be (setenforce is denied and it has
-    // no devmem write of the enforce word): it installs under Enforcing via the two-domain route,
-    // so readiness there is a root ADB shell (u:r:su:s0) plus the dji_services write lane, not a
-    // permissive state. SELinux is read for diagnostics only on the N3.
+    // The G3 is made permissive while its state is prepared. Merely connecting to an N3 remains
+    // read-only: readiness is a root ADB shell plus the service lane; the signature-checked devmem
+    // preparation is delayed until install/uninstall/leave-RAM actually needs to mutate the device.
     let permissive = false, ready: boolean, readyReason: string | undefined;
     if (id.model === "N3") {
       this.lastSelinux = await observeSelinux((cmd) => dev.sh(cmd));
@@ -335,10 +384,9 @@ export class RealGoggles implements Goggles {
     return st.model === "N3" ? this.installN3(bundle, o) : this.installG3(bundle, o);
   }
 
-  // The N3 installs under SELinux Enforcing with the two-domain route (vendor.ts): su:s0 opens
-  // /vendor read-write, dji_services performs the writes it is denied (tgd commit/finalize/rollback
-  // and the session start, over the service lane), su:s0 verifies and closes /vendor read-only.
-  // /vendor is never left writable, even when a step fails.
+  // The N3 first uses the runtime's signature-guarded devmem contract to become permissive. The
+  // staged tgd can then commit from /data over the real ADB shell, while the service lane remains
+  // responsible for launching the installed tgd in dji_services. /vendor is never left writable.
   private async installN3(bundle: Bundle, o: RunOpts): Promise<RunResult> {
     const { log } = o;
     const ram = o.target === "ram";
@@ -346,6 +394,10 @@ export class RealGoggles implements Goggles {
     o.step("prepare");
     const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
+    log("preparing N3 SELinux through the signature-checked /dev/mem route…");
+    if (!(await this.makeN3Permissive(log))) throw new Error(
+      "N3 SELinux could not be made permissive from dji_services: neither known selinux_state address matched and read back as permissive. Nothing was written to /vendor.");
+    log("SELinux is permissive until the next reboot");
     const before = await this.status().catch(() => null);
     if (before?.session?.running) {
       log("stopping the running RAVEN session…");
@@ -357,7 +409,7 @@ export class RealGoggles implements Goggles {
     await this.upload(pkg, o);
 
     o.step("commit");
-    log("installing under SELinux Enforcing (/vendor opened read-write, committed over the root ADB shell, closed read-only)…");
+    log("installing with SELinux Permissive (/vendor opened read-write, committed over the root ADB shell, closed read-only)…");
     const previous = before?.dir ?? (typeof before?.version === "string" ? before.version : null);
     let open = false;
     try {
@@ -480,6 +532,8 @@ export class RealGoggles implements Goggles {
 
   async uninstall(purge: boolean, log: (s: string) => void) {
     const st = await this.requireReady();
+    if (st.model === "N3" && !(await this.makeN3Permissive(log)))
+      throw new Error("N3 SELinux could not be made permissive; uninstall did not start.");
     if (!(await this.status())) { log("RAVEN is not installed"); return; }
     log(purge ? "removing RAVEN and its saved channels…" : "removing RAVEN (saved channels are kept)…");
     if (st.model === "N3") {
@@ -511,6 +565,7 @@ export class RealGoggles implements Goggles {
     const dev = this.need();
     const id = identify((await dev.sh(IDENTITY_QUERY)).out);
     if (id.model === "N3") {
+      if (!(await this.makeN3Permissive())) throw new Error("N3 SELinux could not be made permissive; the RAM session was left unchanged.");
       // The RAM trial's session runs in dji_services and the current symlink lives under /vendor:
       // end it over the service lane with /vendor briefly open (two-domain).
       let open = false;
