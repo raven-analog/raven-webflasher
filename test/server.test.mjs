@@ -19,7 +19,7 @@ await writeFile(join(dir, "builds.json"), JSON.stringify({ builds: [
   { id: "raven-loader-only", channel: "stable", size: 1, sha256: sha },
 ] }));
 process.env.LOCAL_BUILDS = dir;
-const { server, checkEntry } = await import("../server.mjs");
+const { server, checkEntry, checkRam } = await import("../server.mjs");
 await new Promise((r) => server.listen(0, r));
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -51,6 +51,24 @@ test("channel falls back to the release kind", () => {
   assert.equal(checkEntry(e, { prerelease: true }).channel, "test");
   assert.equal(checkEntry(e, { tag_name: "v0.3.0" }).channel, "stable");
   assert.equal(checkEntry(e, { tag_name: "latest" }).channel, "latest");
+});
+
+test("the N3 RAM descriptor is passed through for an N3 entry, and only when complete", () => {
+  const ram = {
+    root: "/data/raven/ram", data_root: "/data/raven", run_root: "/data/raven/run",
+    ipc: "/data/raven/run/raven-analog", push: ["mods/twotoz_analog/", "lib/ui/"],
+    entry: "mods/twotoz_analog/bin/analog_view", daemon: "mods/twotoz_analog/bin/rk_analogd",
+    fonts: "lib/ui", args: ["--freq", "5865"],
+  };
+  const base = { id: "raven-x", model: "N3", standalone: { size: 1, sha256: "a".repeat(64) } };
+  assert.deepEqual(checkEntry({ ...base, ram }, null).ram, ram);
+  // dropped when the model is not N3, or the descriptor is incomplete
+  assert.equal(checkEntry({ ...base, model: "G3", ram }, null).ram, undefined);
+  assert.equal(checkEntry({ ...base, ram: { root: "/data/raven/ram" } }, null).ram, undefined);
+  // bounded and shape-checked directly
+  assert.equal(checkRam(null), null);
+  assert.equal(checkRam({ ...ram, entry: "" }), null);
+  assert.ok(Array.isArray(checkRam(ram).push) && checkRam({ ...ram, push: "x" }).push.length === 0);
 });
 
 test.after(() => server.close());

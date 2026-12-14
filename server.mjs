@@ -42,6 +42,8 @@ export function checkEntry(e, release) {
   const channel = CHANNELS.has(e.channel) ? e.channel
     : release?.prerelease ? "test" : /^v\d/.test(release?.tag_name ?? "") ? "stable" : "latest";
   const s = (v, n = 200) => String(v ?? "").slice(0, n);
+  // N3 only: the RAM-daemon descriptor, bounded and shape-checked (dropped when incomplete)
+  const ram = e.model === "N3" ? checkRam(e.ram, s) : null;
   return {
     id: e.id, channel, title: s(e.title || e.id, 80), notes: s(e.notes, 2000), date: s(e.date || release?.published_at, 40),
     git: s(e.git, 40), mod_version: s(e.mod_version, 40), core: s(e.core, 40),
@@ -50,6 +52,20 @@ export function checkEntry(e, release) {
     ...(e.profile ? { profile: s(e.profile, 20) } : {}),
     firmware: Array.isArray(e.firmware) ? e.firmware.map((f) => s(f, 20)) : [],
     standalone: { size: sa.size, sha256: sa.sha256, url: `/api/bundle/${e.id}/standalone` },
+    ...(ram ? { ram } : {}),
+  };
+}
+
+/** The N3 RAM-daemon descriptor from a release entry, sanitised and bounded; null when any required
+ *  field is missing, so the flasher simply treats the build as having no RAM route. */
+export function checkRam(r, s = (v, n = 200) => String(v ?? "").slice(0, n)) {
+  if (!r || typeof r !== "object") return null;
+  const arr = (v) => (Array.isArray(v) ? v.slice(0, 64).map((x) => s(x, 200)) : []);
+  const req = ["root", "data_root", "run_root", "ipc", "entry", "daemon", "fonts"];
+  if (!req.every((k) => typeof r[k] === "string" && r[k])) return null;
+  return {
+    root: s(r.root), data_root: s(r.data_root), run_root: s(r.run_root), ipc: s(r.ipc),
+    push: arr(r.push), entry: s(r.entry), daemon: s(r.daemon), fonts: s(r.fonts), args: arr(r.args),
   };
 }
 

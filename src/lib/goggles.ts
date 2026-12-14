@@ -1,18 +1,22 @@
 // The goggles, as the pages see them: real (WebUSB ADB) or the mock (?mock in the URL).
 //
-// RAVEN installs standalone: its own small runtime (raven-analog/raven standalone/, derived from
-// tinkerglass) in /vendor/raven. The install follows tinkerglass' host/core/src/install.ts
-// (AGPL-3.0-or-later, Copyright Zuim and contributors), cut down to one mod: upload an extracted
-// version to /data/raven/stage, `tgd commit` from the upload, start the session in the stock UI's
-// domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
+// Two install routes, by model:
+//  - G3: RAVEN installs standalone — its own small runtime (raven-analog/raven standalone/, derived
+//    from tinkerglass) in /vendor/raven. The install follows tinkerglass' host/core/src/install.ts
+//    (AGPL-3.0-or-later, Copyright Zuim and contributors), cut down to one mod: upload an extracted
+//    version to /data/raven/stage, `tgd commit` from the upload, start the session in the stock UI's
+//    domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
+//  - N3: no /vendor install is possible (Enforcing policy, no permissive toggle). RAVEN runs as a
+//    non-persistent RAM-daemon trial instead — stage the receiver bins on /data under the root ADB
+//    shell and launch analog_view, which loads the Sparrow2 hook, starts rk_analogd and draws
+//    VIDEO0 itself (the build's `ram` descriptor). Nothing is written to /vendor; see installN3.
 import { compatible, identify, IDENTITY_QUERY, models, type Identity, type Route } from "./models.ts";
-import type { Bundle } from "./builds.ts";
+import type { Bundle, RamDescriptor } from "./builds.ts";
 import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
-import { enableAdb as enableAdbOverUsb, runN3ServiceCommand } from "./usb-enable.ts";
-import { PROBE, RAVEN, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
+import { enableAdb as enableAdbOverUsb } from "./usb-enable.ts";
+import { PROBE, RAVEN, RAVEN_N3, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package } from "./package.ts";
 import { isRootContext, observeSelinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
-import { remountVendor, type MountMode } from "./vendor.ts";
 
 export type Step = "check" | "prepare" | "upload" | "commit" | "start" | "health" | "finish";
 
@@ -80,9 +84,9 @@ const SELINUX_PERMISSIVE_WORD = "0x01000000";
 /** tinkerglass' contract: health_check_s 35, plus the stock UI's settle time and margin. */
 const HEALTH_TIMEOUT_MS = 90_000;
 const START_GRACE_MS = 5000;
-// The N3 session is launched over the one-shot service lane, not a persistent shell, so it can take
-// longer to appear in `tgd status`; don't give up before this.
-const N3_START_GRACE_MS = 20_000;
+// The N3 RAM daemon has to load the Sparrow2 hook on-device and bring the stream up before the
+// receiver reports usb=1 / demod=quadversity; don't give up before this.
+const N3_START_GRACE_MS = 30_000;
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const healthy = (s: TgdStatus | null) => !!s?.session?.running && /healthy=1/.test(s.session.info ?? "");
@@ -105,8 +109,7 @@ export class RealGoggles implements Goggles {
   private dev?: GogglesAdb;
   private lastSelinux?: SelinuxCheck;
   private adbOpts: AdbOpts;
-  enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
-  n3Service: typeof runN3ServiceCommand = runN3ServiceCommand;   // dji_services write lane (tests replace it)
+  enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the ADB enable (tests replace it)
   private pkgs = new Map<string, Package>();
   constructor(adbOpts: AdbOpts = {}) { this.adbOpts = adbOpts; }
 
@@ -182,52 +185,6 @@ export class RealGoggles implements Goggles {
     return this.lastSelinux.mode;
   }
 
-  /** Run one command as uid 0 in u:r:dji_services:s0 over the service lane (the N3 write side of
-   *  the two-domain install). Throws on a missing lane or a refused command. */
-  private async service(cmd: string): Promise<void> {
-    const usb = this.need().usb;
-    if (!usb) throw new Error("The N3 service lane is not available: reconnect the goggles over USB and try again.");
-    const r = await this.n3Service(usb, cmd);
-    if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
-  }
-
-  /** Run a short command in dji_services and recover its stdout/stderr through unique files in
-   *  /data/dji. The service lane itself returns only "processed", never command output or status.
-   *  Unique names make a command that did not run indistinguishable from neither a stale success
-   *  nor a previous probe; the ADB shell only reads and removes the result files. */
-  private async serviceCapture(cmd: string): Promise<{ out: string; err: string }> {
-    const token = Math.random().toString(36).slice(2, 9);
-    const stem = `/data/dji/.rd${token}`;
-    await this.service(`${cmd} >${stem}o 2>${stem}e`);
-    const mark = "@@RAVEN_STDERR@@";
-    const r = await this.need().sh(`cat ${stem}o 2>/dev/null; printf '\\n${mark}\\n'; ` +
-      `cat ${stem}e 2>/dev/null; rm -f ${stem}o ${stem}e`);
-    const split = r.out.indexOf(`\n${mark}\n`);
-    return split < 0 ? { out: r.out.trim(), err: "result marker missing" } : {
-      out: r.out.slice(0, split).trim(), err: r.out.slice(split + mark.length + 2).trim(),
-    };
-  }
-
-  /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
-  private tryRemount(mode: MountMode) {
-    return remountVendor((cmd) => this.need().sh(cmd), mode);
-  }
-
-  /** Open /vendor for writing. Throws if the verified read-back is not rw: the install cannot
-   *  proceed, and nothing has been written, so /vendor is left as it was. */
-  private async openVendor(): Promise<void> {
-    const r = await this.tryRemount("rw");
-    if (!r.ok) throw new Error(`Could not remount /vendor read-write (now ${r.observed}${r.out ? `: ${r.out}` : ""}).`);
-  }
-
-  /** Restore /vendor to read-only, retrying once. Warns but never throws: a transient read-back must
-   *  not turn a healthy install into a failure, yet /vendor must never be left writable in silence. */
-  private async closeVendor(log: (s: string) => void): Promise<void> {
-    let r = await this.tryRemount("ro");
-    if (!r.ok) r = await this.tryRemount("ro");
-    if (!r.ok) log(`WARNING: /vendor is still ${r.observed} and should be read-only — reboot the goggles to restore it (${r.out || "no mount output"}).`);
-  }
-
   /** Make SELinux permissive until the next reboot through the signature-guarded /dev/mem route
    *  shared with tgd boot. The 32-bit word is read back after the byte write: getenforce alone is
    *  not a valid verifier on the N3 because u:r:su:s0 may be denied that query. */
@@ -249,28 +206,69 @@ export class RealGoggles implements Goggles {
     return false;
   }
 
-  /** N3 variant of the guarded devmem route. tgd boot performs this mapping in dji_services; the
-   *  hardware run proved the su:s0 ADB domain cannot perform the same probe. Read and write in
-   *  dji_services, carry only the output back through /data/dji, and require an exact word readback. */
-  private async makeN3Permissive(log: (s: string) => void = () => {}): Promise<boolean> {
-    for (const a of SELINUX.addrs) {
-      const read = await this.serviceCapture(`busybox devmem ${a} 32`);
-      const word = read.out.trim().toLowerCase();
-      if (!SELINUX.sigs.includes(word)) {
-        log(`N3 SELinux probe ${a}: ${read.err || read.out || "no output"}`);
-        continue;
-      }
-      if (word === SELINUX_PERMISSIVE_WORD) return true;
-      const target = "0x" + (parseInt(a, 16) + SELINUX.enforceOffset).toString(16);
-      await this.service(`busybox devmem ${target} 8 0x00`);
-      for (let i = 0; i < 10; i++) {
-        const verify = await this.serviceCapture(`busybox devmem ${a} 32`);
-        if (verify.out.trim().toLowerCase() === SELINUX_PERMISSIVE_WORD) return true;
-        if (i === 9) log(`N3 SELinux readback ${a}: ${verify.err || verify.out || "no output"}`);
-        else await wait(300);
+  // ---- N3 RAM-daemon runtime -------------------------------------------------------------------
+  // The N3 is never installed into /vendor: its Enforcing policy forbids the write, the staged tgd
+  // is not executable there, and there is no runtime permissive toggle (setenforce denied, every
+  // /dev/mem access EPERM). So RAVEN runs the proven bench path over ADB instead — stage the
+  // receiver bins on /data under the root ADB shell (u:r:su:s0) and launch analog_view, which loads
+  // the Sparrow2 hook on-device, starts rk_analogd and draws VIDEO0 itself. No /vendor write, no
+  // SELinux toggle, nothing to brick; a power cycle returns the goggles to stock.
+
+  /** The RAM descriptor for a run (the build's own), or the stable defaults for `state` detection. */
+  private ramPaths(bundle?: Bundle): RamDescriptor {
+    return bundle?.build.ram ?? {
+      root: RAVEN_N3.root, data_root: RAVEN_N3.dataRoot, run_root: RAVEN_N3.run, ipc: RAVEN_N3.ipc,
+      push: [], entry: RAVEN_N3.entry, daemon: RAVEN_N3.daemon, fonts: RAVEN_N3.fonts, args: [],
+    };
+  }
+
+  /** Is our RAM-trial viewer running now? */
+  private async n3Alive(): Promise<boolean> {
+    return (await this.need().sh(`pidof ${RAVEN_N3.process} >/dev/null 2>&1 && echo up`)).out.includes("up");
+  }
+
+  /** The receiver's analog.status as key=value pairs (empty when there is no status file). */
+  private async n3StatusKV(ipc: string): Promise<Record<string, string>> {
+    const r = await this.need().sh(`cat ${ipc}/analog.status 2>/dev/null`);
+    const kv: Record<string, string> = {};
+    for (const line of r.out.split("\n")) { const i = line.indexOf("="); if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
+    return kv;
+  }
+
+  /** Stop a running RAM trial: ask analog_view to restore stock digital (best effort), then make
+   *  sure both processes are gone. Never throws. */
+  private async n3Stop(ram: RamDescriptor, log: (s: string) => void = () => {}): Promise<void> {
+    const entry = `${ram.root}/${ram.entry}`;
+    await this.need().sh(
+      `[ -x ${shq(entry)} ] && TG_UI_FONTS=${shq(`${ram.root}/${ram.fonts}`)} ${shq(entry)} stop >/dev/null 2>&1; ` +
+      `pkill -x ${RAVEN_N3.process} 2>/dev/null; pkill -x rk_analogd 2>/dev/null; true`).catch(() => {});
+    for (let i = 0; i < 10 && (await this.n3Alive()); i++) await wait(300);
+    log("stopped the running RAM trial");
+  }
+
+  /** Wait for the viewer to come up: its process stays alive and the receiver reports the Sparrow2
+   *  link with the CP Fusion hook loaded (usb=1, demod=quadversity). A rejected hook
+   *  (demod=unavailable) fails. Without a VTX there is no picture yet, which is not a failure. */
+  private async n3WaitUp(ram: RamDescriptor, log: (s: string) => void): Promise<boolean> {
+    const t0 = Date.now();
+    let told = false, lastDemod = "";
+    while (Date.now() - t0 < N3_START_GRACE_MS) {
+      await wait(1000);
+      if (!(await this.n3Alive())) return false;   // exited during start: the log says why
+      const kv = await this.n3StatusKV(ram.ipc);
+      if (!Object.keys(kv).length) continue;
+      if (!told) { told = true; log(`receiver: demod=${kv.demod ?? "?"} usb=${kv.usb ?? "?"} cfg=${kv.cfg ?? "?"} stream=${kv.stream ?? "?"}`); }
+      if (kv.demod && kv.demod !== lastDemod) lastDemod = kv.demod;
+      if (kv.demod === "unavailable") { log("the CP Fusion hook was rejected (demod=unavailable)"); return false; }
+      if (kv.usb === "1" && kv.demod === "quadversity") {
+        log(`receiver up: signal_db=${kv.signal_db ?? "?"} link=${kv.link ?? "?"} st_video0=${kv.st_video0 ?? "0"} fps`);
+        return true;
       }
     }
-    return false;
+    // still running at the grace deadline but the Sparrow link never confirmed: report, treat as
+    // started (the daemon is up; it keeps retrying the hook and the window)
+    log(`analog_view is running; the Sparrow2 link has not confirmed yet (demod=${lastDemod || "?"})`);
+    return this.n3Alive();
   }
 
   async state(): Promise<GogState> {
@@ -279,19 +277,16 @@ export class RealGoggles implements Goggles {
     const id = identify(response.code === 0 ? response.out : "");
     if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
-    // The G3 is made permissive while its state is prepared. Merely connecting to an N3 remains
-    // read-only: readiness is a root ADB shell plus the service lane; the signature-checked devmem
-    // preparation is delayed until install/uninstall/leave-RAM actually needs to mutate the device.
+    // The G3 is made permissive while its state is prepared. Connecting to an N3 stays read-only:
+    // readiness is only a root ADB shell (u:r:su:s0). RAVEN never installs into /vendor on the N3,
+    // so there is no SELinux toggle and no service lane to prepare.
     let permissive = false, ready: boolean, readyReason: string | undefined;
     if (id.model === "N3") {
       this.lastSelinux = await observeSelinux((cmd) => dev.sh(cmd));
-      const root = isRootContext(this.lastSelinux), lane = !!dev.usb;
-      ready = root && lane;
-      readyReason = !root
-        ? "RAVEN needs a root ADB shell on the N3 (u:r:su:s0). The connected shell is not root: open the N3's root ADB and connect again."
-        : !lane
-        ? "RAVEN needs the N3 service lane to write /vendor from dji_services under SELinux Enforcing. Reconnect the goggles over USB and try again."
-        : undefined;
+      const root = isRootContext(this.lastSelinux);
+      ready = root;
+      readyReason = root ? undefined
+        : "RAVEN needs a root ADB shell on the N3 (u:r:su:s0). The connected shell is not root: open the N3's root ADB and connect again.";
     } else {
       permissive = await this.makePermissive();
       ready = permissive;
@@ -299,22 +294,36 @@ export class RealGoggles implements Goggles {
     }
     const probe = parseProbe((await dev.sh(PROBE)).out);
     const mode = classify(probe);
-    const s = probe.raven.status;
-    const installed = !!s?.installed;
+    let raven: string | null, ram: boolean, running: boolean, dir: string | null;
+    let bootStart = false, lastBoot: string | null = null, lastCrash: string | null = null;
+    if (id.model === "N3") {
+      // RAVEN on the N3 is RAM only: a running analog_view, never a /vendor install.
+      running = ready && (await this.n3Alive());
+      ram = running;
+      dir = running ? RAVEN_N3.root : null;
+      raven = running ? ((await dev.sh(`cat ${RAVEN_N3.version} 2>/dev/null`)).out.trim() || "?") : null;
+    } else {
+      const s = probe.raven.status;
+      const installed = !!s?.installed;
+      raven = installed ? s?.mods?.find((m) => m.kind === "mod")?.version ?? s?.version ?? "?" : null;
+      dir = installed ? s?.dir ?? null : null;
+      ram = !!s?.ram; bootStart = !!s?.armed; running = !!s?.session?.running;
+      lastBoot = s?.last_boot ?? null; lastCrash = s?.last_crash ?? null;
+    }
     return {
       ...id, permissive, ready, readyReason, selinux: this.lastSelinux, mode,
       other: probe.tinkerglass.present ? `tinkerglass ${probe.tinkerglass.status?.version ?? ""}`.trim()
         : probe.tinkerglass.partial ? "tinkerglass (incomplete uninstall)"
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
         : probe.natartos.present ? "natartos" : null,
-      raven: installed ? s?.mods?.find((m) => m.kind === "mod")?.version ?? s?.version ?? "?" : null,
-      // N3 boot start is unavailable (its boot hook is unverified): RAM trial or non-persistent install only
-      dir: installed ? s?.dir ?? null : null, ram: !!s?.ram, bootStart: !!s?.armed, bootStartPossible: firmwareOk && id.model === "G3",
-      running: !!s?.session?.running, lastBoot: s?.last_boot ?? null, lastCrash: s?.last_crash ?? null,
+      raven,
+      // N3 boot start is unavailable (RAM-daemon trial only); only the G3 installs to /vendor.
+      dir, ram, bootStart, bootStartPossible: firmwareOk && id.model === "G3",
+      running, lastBoot, lastCrash,
     };
   }
 
-  /** Ensure the install may proceed — the G3 permissive, or the N3's two-domain prerequisites — and
+  /** Ensure the install may proceed — the G3 permissive, or the N3's root ADB shell — and
    *  return the assessed state. Reads the goggles afresh. */
   private async requireReady(): Promise<GogState> {
     const st = await this.state();
@@ -384,90 +393,56 @@ export class RealGoggles implements Goggles {
     return st.model === "N3" ? this.installN3(bundle, o) : this.installG3(bundle, o);
   }
 
-  // The N3 first uses the runtime's signature-guarded devmem contract to become permissive. The
-  // staged tgd can then commit from /data over the real ADB shell, while the service lane remains
-  // responsible for launching the installed tgd in dji_services. /vendor is never left writable.
+  // The N3 runs the package as a non-persistent RAM-daemon trial: the receiver bins and fonts are
+  // staged on /data under the root ADB shell and analog_view is launched from there. It loads the
+  // Sparrow2 hook on-device, starts rk_analogd next to it and draws VIDEO0 itself. Nothing is
+  // written to /vendor and SELinux is never toggled; the target is always RAM here.
   private async installN3(bundle: Bundle, o: RunOpts): Promise<RunResult> {
     const { log } = o;
-    const ram = o.target === "ram";
+    const dev = this.need();
+    const ram = bundle.build.ram;
+    if (!ram) throw new Error(
+      "This build has no N3 RAM-daemon descriptor. Rebuild RAVEN from the n3_0900 profile (raven-analog/raven).");
 
     o.step("prepare");
     const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
-    log("preparing N3 SELinux through the signature-checked dji_services /dev/mem route…");
-    if (!(await this.makeN3Permissive(log))) throw new Error(
-      "N3 SELinux could not be made permissive from dji_services: neither known selinux_state address matched and read back as permissive. Nothing was written to /vendor.");
-    log("SELinux is permissive until the next reboot");
-    const before = await this.status().catch(() => null);
-    if (before?.session?.running) {
-      log("stopping the running RAVEN session…");
-      await this.service(`${RAVEN.tgd} stop`).catch((e) => log(`stop: ${e instanceof Error ? e.message : e}`));
-    }
+    const staged = pkg.files.filter((f) => ram.push.some((p) => f.path === p.replace(/\/$/, "") || f.path.startsWith(p)));
+    if (!staged.length) throw new Error("the package has no files to stage for the N3 RAM route");
+    await this.n3Stop(ram, log);   // end any earlier trial (restores stock digital first)
 
     o.step("upload");
-    log(`uploading ${pkg.files.length} files…`);
-    await this.upload(pkg, o);
+    const dirs = new Set<string>([ram.run_root]);
+    for (const f of staged) dirs.add(`${ram.root}/${f.path}`.replace(/\/[^/]+$/, ""));
+    const mk = await dev.sh(`umask 022; rm -rf ${shq(ram.root)} && mkdir -p ${[...dirs].map(shq).join(" ")}`);
+    if (mk.code !== 0) throw new Error(`cannot prepare ${ram.root}: ${mk.out.trim().slice(-200)}`);
+    log(`staging ${staged.length} files to ${ram.root}…`);
+    const total = staged.reduce((n, f) => n + f.size, 0);
+    let done = 0;
+    for (const f of staged) { await dev.push(`${ram.root}/${f.path}`, f.data, f.mode); done += f.size; o.progress(done, total); }
+    await dev.sh(`chmod 755 ${shq(`${ram.root}/${ram.entry}`)} ${shq(`${ram.root}/${ram.daemon}`)}`);
+    await dev.push(`${ram.root}/version`, new TextEncoder().encode(pkg.dir), 0o644);
 
-    o.step("commit");
-    log("installing with SELinux Permissive (/vendor opened read-write, committed over the root ADB shell, closed read-only)…");
-    const previous = before?.dir ?? (typeof before?.version === "string" ? before.version : null);
-    let open = false;
-    try {
-      await this.openVendor(); open = true;
-      // Run the staged tgd (it lives in /data, where su:s0 may exec) over the ADB shell, not the
-      // blind log-export lane. The lane was only ever used here because the policy was *assumed* to
-      // deny su:s0 the /vendor write — never tested, and the lane cannot run a command of this
-      // length at all. su:s0 is a full root shell with a real exit code: if it can write and label
-      // /vendor after the rw remount, the commit lands; if not, tgd's own error surfaces on a
-      // reliable channel. `su is denied execute_no_trans on vendor_file` (OpenN3Display) blocks
-      // *executing* from /vendor, not *writing* it — which is what commit does.
-      const commit = await this.tgd(`commit ${RAVEN.stage}${ram ? " --ram" : ""}`, RAVEN.stageTgd);
-      log(`committed ${typeof commit.dir === "string" ? commit.dir : pkg.dir}`);
-      await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3, commit over su:s0)`)} >/dev/null 2>&1`);
+    o.step("start");
+    log("starting analog_view (loads the Sparrow2 hook, starts rk_analogd, draws VIDEO0)…");
+    const entry = `${ram.root}/${ram.entry}`, fonts = `${ram.root}/${ram.fonts}`;
+    const args = (ram.args ?? []).map(shq).join(" ");
+    // setsid + detach so the viewer keeps running after the one-shot ADB shell returns
+    const launch = await dev.sh(
+      `cd ${shq(ram.root)} && TG_UI_FONTS=${shq(fonts)} setsid ${shq(entry)} ${args} </dev/null >${shq(`${ram.root}/view.log`)} 2>&1 &`);
+    if (launch.code !== 0) throw new Error(`could not launch analog_view: ${launch.out.trim().slice(-200)}`);
 
-      o.step("start");
-      log("starting RAVEN…");
-      // Launched over the one-shot log-export shell, which exits as soon as it replies: detach into
-      // its own session (setsid) and background it so the session is not reaped with that shell.
-      await this.service(`setsid ${RAVEN.tgd} start --detach </dev/null >/dev/null 2>&1 &`);
-
-      o.step("health");
-      const after = await this.waitHealthy(log, N3_START_GRACE_MS);
-
-      if (healthy(after)) {
-        o.step("finish");
-        if (previous && !ram) { await this.service(`${RAVEN.tgd} finalize`); log(`removed the previous version ${previous}`); }
-        await this.closeVendor(log); open = false;
-        log(`${pkg.dir} is running and healthy`);
-        return { ok: true, rolledBack: false, dir: pkg.dir };
-      }
-
-      const error = notHealthy(before, after);
-      log(error);
-      // N3 bring-up diagnostics: what did tgd actually report, so we can tell a session that never
-      // started from one that started but is not (yet) healthy.
-      log(`tgd reports: running=${!!after?.session?.running}, health="${after?.session?.info ?? "none"}"` +
-        `${after?.index_error ? `, index_error=${after.index_error}` : ""}${after?.last_crash ? `, last_crash=${after.last_crash}` : ""}`);
-      const dump = await this.need().sh(`${RAVEN.tgd} status 2>&1`).catch(() => null);
-      if (dump?.out?.trim()) log(`tgd status: ${dump.out.trim().slice(-700)}`);
-      let rolledBack = false;
-      if (previous && !ram) {
-        log(`rolling back to ${previous}…`);
-        try {
-          await this.service(`${RAVEN.tgd} stop`).catch(() => {});
-          await this.service(`${RAVEN.tgd} rollback`);
-          rolledBack = true;
-          await this.service(`${RAVEN.tgd} start --detach`).catch(() => {});
-        } catch (e) { log(`rollback failed: ${e instanceof Error ? e.message : e}`); }
-      } else {
-        await this.service(`${RAVEN.tgd} stop`).catch(() => {});
-      }
-      await this.closeVendor(log); open = false;
-      return { ok: false, rolledBack, error };
-    } finally {
-      // never leave /vendor writable, whatever failed above
-      if (open) await this.closeVendor(log);
+    o.step("health");
+    if (await this.n3WaitUp(ram, log)) {
+      o.step("finish");
+      log(`${pkg.dir} is running from RAM`);
+      return { ok: true, rolledBack: false, dir: ram.root };
     }
+    const tail = (await dev.sh(
+      `tail -n 20 ${shq(`${ram.root}/view.log`)} 2>/dev/null; tail -n 20 ${shq(`${ram.ipc}/rk_analogd.log`)} 2>/dev/null`)).out.trim();
+    if (tail) log(`logs: ${tail.slice(-800)}`);
+    await this.n3Stop(ram);
+    return { ok: false, rolledBack: false, error: "analog_view did not come up (see the log)" };
   }
 
   // The G3 route: SELinux is permissive, so the whole install runs over the ADB shell.
@@ -532,27 +507,22 @@ export class RealGoggles implements Goggles {
 
   async uninstall(purge: boolean, log: (s: string) => void) {
     const st = await this.requireReady();
-    if (st.model === "N3" && !(await this.makeN3Permissive(log)))
-      throw new Error("N3 SELinux could not be made permissive; uninstall did not start.");
+    if (st.model === "N3") {
+      // RAM-daemon trial: stop it (stock digital restored) and remove the /data tree. No /vendor
+      // write and no SELinux toggle, so there is nothing to undo there.
+      const ram = this.ramPaths();
+      await this.n3Stop(ram, log);
+      log(purge ? "removing the RAM runtime and saved channels…" : "removing the RAM runtime (saved channels are kept)…");
+      await this.need().sh(purge ? `rm -rf ${shq(ram.data_root)}` : `rm -rf ${shq(ram.root)} ${shq(ram.run_root)}`);
+      log("removed; the stock UI is running");
+      log("a power cycle returns the radio fully to stock");
+      return;
+    }
     if (!(await this.status())) { log("RAVEN is not installed"); return; }
     log(purge ? "removing RAVEN and its saved channels…" : "removing RAVEN (saved channels are kept)…");
-    if (st.model === "N3") {
-      // Removing /vendor/raven is a /vendor write: the two-domain route again (vendor.ts).
-      let open = false;
-      try {
-        await this.service(`${RAVEN.tgd} stop`).catch(() => {});
-        await this.openVendor(); open = true;
-        await this.service(`${RAVEN.tgd} uninstall${purge ? " --purge" : ""}`);
-      } finally {
-        if (open) await this.closeVendor(log);
-      }
-      log("removed; the stock UI is running");
-      log("restart the goggles once to finish (radio fully stock)");
-    } else {
-      const r = await this.tgd(`uninstall${purge ? " --purge" : ""}`);
-      log(`removed${r.ram ? " (including the RAM try)" : ""}; the stock UI is running`);
-      log("restart the goggles once to finish (radio fully stock, SELinux back to normal)");
-    }
+    const r = await this.tgd(`uninstall${purge ? " --purge" : ""}`);
+    log(`removed${r.ram ? " (including the RAM try)" : ""}; the stock UI is running`);
+    log("restart the goggles once to finish (radio fully stock, SELinux back to normal)");
   }
 
   async setBootStart(on: boolean) {
@@ -565,12 +535,9 @@ export class RealGoggles implements Goggles {
     const dev = this.need();
     const id = identify((await dev.sh(IDENTITY_QUERY)).out);
     if (id.model === "N3") {
-      if (!(await this.makeN3Permissive())) throw new Error("N3 SELinux could not be made permissive; the RAM session was left unchanged.");
-      // The RAM trial's session runs in dji_services and the current symlink lives under /vendor:
-      // end it over the service lane with /vendor briefly open (two-domain).
-      let open = false;
-      try { await this.openVendor(); open = true; await this.service(`${RAVEN.tgd} leave-ram`); }
-      finally { if (open) await this.closeVendor(() => {}); }
+      // Stop the viewer (stock digital restored); the staged /data files are left for a quick
+      // restart, and a reboot would clear the running process just the same.
+      await this.n3Stop(this.ramPaths());
     } else {
       await this.tgd("leave-ram");
     }

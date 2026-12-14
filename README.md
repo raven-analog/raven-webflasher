@@ -9,8 +9,9 @@ build picker with its matching build already selected: a Goggles 3 on 01.00.1600
 
 Web flasher for DJI Goggles 3 (G3 Beta) and Goggles N3 (Early Alpha): pick a RAVEN build, try it in
 RAM or install it, update to a newer one. Runs in Chrome or Edge over WebUSB, nothing to install on
-the PC. N3 is Early Alpha and still in bring-up: it installs and runs through the same path as G3, but
-may not show an analog picture yet, and start-at-power-on is G3 only (the N3 boot hook is unverified).
+the PC. N3 is Early Alpha and still in bring-up: it runs **from RAM only** (a different route from
+the G3) — nothing is written to the goggles and SELinux is never touched, so a reboot returns them
+to stock. There is no entry in DJI's menu on the N3; the analog view comes up on its own on VIDEO0.
 
 RAVEN installs **standalone**: with its own small runtime (raven-analog/raven `standalone/`,
 derived from tinkerglass), no mod loader needed. The only change in the goggles' menus is ANALOG in
@@ -45,10 +46,13 @@ build version. It checks the firmware list of each package before selection and 
 - **G3 Beta** uses `e3t_zv902`, incremental `38460`, DJI build `10.00.67.17` (01.00.1600). The
   flasher installs the `g3_1600` package: RAM trial, install, and start-at-power-on.
 - **N3 Early Alpha** uses `e3t_zv300`, incremental `29024` (01.00.0900) — its only supported
-  firmware. The flasher installs the `n3_0900` package: RAM trial or install. N3 is still
-  bring-up ([raven#24](https://github.com/raven-analog/raven/pull/24)), so it may not show a
-  picture yet and start-at-power-on is unavailable (the N3 boot hook is unverified); SELinux goes
-  permissive through the same firmware-agnostic path as G3 and fails gracefully if it does not
+  firmware. The flasher runs the `n3_0900` package as a **RAM-daemon trial only**, never a /vendor
+  install: the N3's Enforcing policy forbids the /vendor write and offers no permissive toggle, so
+  the flasher stages the receiver bins on `/data` under the root ADB shell and launches
+  `analog_view`, which loads the Sparrow2 hook, starts `rk_analogd` and draws VIDEO0 itself (the
+  build's `ram` descriptor). Nothing is written to /vendor and SELinux is never toggled; a power
+  cycle returns the goggles to stock. Start-at-power-on and the DJI-menu entry are G3 only. See
+  [raven#24](https://github.com/raven-analog/raven/pull/24) and the N3 notes in `docs/N3-PORT.md`
   match. Preview at `/flasher?mock=n3`. The flasher can turn ADB on on 01.00.0900 only (below).
 - Unknown or conflicting identities stop before the install flow. The new detection logic
   has been tested with simulated properties and still needs verification on both models.

@@ -186,9 +186,9 @@ test("connect: an allowed goggles needs no picker; otherwise the G3 route, or th
   assert.ok(calls.includes("sending the ADB enable…"));
 });
 
-// ---- state(): install readiness is per model. G3 is made permissive via devmem; the N3 installs
-// under SELinux Enforcing (two-domain) and is ready when the ADB shell is root and the service lane
-// is present. SELinux is never toggled on the N3. ----
+// ---- state(): install readiness is per model. G3 is made permissive via devmem; the N3 runs a
+// RAM-daemon trial from /data and is ready as soon as the ADB shell is root (u:r:su:s0). SELinux is
+// never toggled on the N3 and nothing is written to /vendor. ----
 
 // A scripted ADB shell: identity, getenforce, id/id -Z, devmem and the install-mode PROBE.
 const scripted = (model, enforce, calls, opts = {}) => {
@@ -221,9 +221,9 @@ const stateOf = async (t, model, enforce, opts = {}) => {
   return { st: await run(t, g.state()), calls };
 };
 
-test("N3: ready under Enforcing with a root shell and the service lane; no devmem, no setenforce", async t => {
-  // A root ADB shell (u:r:su:s0) and the dji_services lane are the N3 prerequisites; SELinux stays
-  // Enforcing and the two-domain install proceeds, so the build picker opens.
+test("N3: ready under Enforcing with a root shell alone; no devmem, no setenforce", async t => {
+  // A root ADB shell (u:r:su:s0) is the only N3 prerequisite: RAVEN runs as a RAM-daemon trial from
+  // /data, never a /vendor install, so SELinux stays Enforcing and the build picker opens.
   const ok = await stateOf(t, "N3", "Enforcing");
   assert.equal(ok.st.model, "N3");
   assert.equal(ok.st.permissive, false, "SELinux is left Enforcing on the N3");
@@ -238,10 +238,10 @@ test("N3: ready under Enforcing with a root shell and the service lane; no devme
   assert.match(noRoot.st.readyReason, /root ADB shell/);
   assert.ok(!noRoot.calls.some((c) => c.includes("devmem")));
 
-  // root shell but no service lane (no USB handle): not ready, names the lane
+  // no USB service lane handle: still ready — the RAM-daemon route needs only the root ADB shell
   const noLane = await stateOf(t, "N3", "Enforcing", { usb: undefined });
-  assert.equal(noLane.st.ready, false);
-  assert.match(noLane.st.readyReason, /service lane/);
+  assert.equal(noLane.st.ready, true);
+  assert.equal(noLane.st.readyReason, undefined);
 });
 
 test("G3: the kernel enforce-word devmem path is still used", async t => {

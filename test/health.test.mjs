@@ -39,87 +39,75 @@ test("only a healthy session advances to finish and arms boot", async () => {
   assert.ok(commands.includes("arm"));
 });
 
-// N3: the signature-checked devmem preparation runs before any upload or /vendor mutation. The
-// commit then runs over ADB; start/stop/rollback remain on the dji_services lane.
-async function installN3(after, { before, target = "vendor", roOk = true, commitError, permissive = true } = {}) {
+// N3: a non-persistent RAM-daemon trial. The receiver bins and fonts are staged on /data under the
+// root ADB shell and analog_view is launched from there — no /vendor write, no SELinux toggle.
+function n3Package() {
+  const f = (path, size) => ({ path, mode: 0o644, label: "file", sha256: "", size, data: new Uint8Array(size) });
+  return { dir: "v0.1.7-abc1234", index: "", version: "0.1.7", id: "abc12345", files: [
+    f("mods/twotoz_analog/bin/analog_view", 10),
+    f("mods/twotoz_analog/bin/rk_analogd", 10),
+    f("mods/twotoz_analog/assets/raven_logo.rgba", 5),
+    f("lib/ui/body.tgf", 5),
+    f("bin/tgd", 5),          // in the package but not staged on the N3 (not under a push prefix)
+    f("core/display.so", 5),  // likewise
+  ] };
+}
+const N3_RAM = {
+  root: "/data/raven/ram", data_root: "/data/raven", run_root: "/data/raven/run",
+  ipc: "/data/raven/run/raven-analog", push: ["mods/twotoz_analog/", "lib/ui/"],
+  entry: "mods/twotoz_analog/bin/analog_view", daemon: "mods/twotoz_analog/bin/rk_analogd",
+  fonts: "lib/ui", args: ["--freq", "5865"],
+};
+async function installN3Ram(up, { ram = N3_RAM } = {}) {
   const g = new RealGoggles();
-  const steps = [], events = [], logs = [];
-  g.pkgs.set("test", { dir: "test", files: [] });
-  g.upload = async () => { events.push("upload"); };
+  const steps = [], sh = [], pushed = [], logs = [];
+  g.pkgs.set("test", n3Package());
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
-  g.status = async () => before ?? { last_crash: "old crash" };
-  g.need = () => ({ usb: {}, sh: async () => ({ code: 0, out: "" }) });
-  g.makeN3Permissive = async () => { events.push("permissive"); return permissive; };
-  g.tgd = async (args) => {   // the staged tgd over su:s0 (commit); throws tgd's own error on failure
-    events.push("tgd:" + args);
-    if (commitError) throw new Error(`tgd commit: ${commitError}`);
-    return { ok: true, dir: "test" };
-  };
-  g.service = async cmd => { events.push("service:" + cmd); };   // the dji_services lane (start/stop/rollback)
-  g.tryRemount = async mode => {   // the verified /vendor remount seam (vendor.ts in production)
-    events.push("remount:" + mode);
-    const ok = mode === "rw" ? true : roOk;
-    return { ok, mode, out: ok ? "" : "mount: '/vendor' not user mountable", observed: ok ? mode : "rw" };
-  };
-  g.waitHealthy = async () => after;
+  g.need = () => ({
+    sh: async cmd => { sh.push(cmd); return { code: 0, out: "" }; },
+    push: async (path) => { pushed.push(path); },
+  });
+  g.n3Stop = async () => { sh.push("stop"); };
+  g.n3WaitUp = async () => up;
   let result, thrown;
   try {
-    result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {} } }, {
-      target, bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
+    result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {}, ...(ram ? { ram } : {}) } }, {
+      target: "ram", bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
     });
   } catch (e) { thrown = e; }
-  return { result, thrown, steps, events, logs };
+  return { result, thrown, steps, sh, pushed, logs };
 }
 
-test("N3 install opens /vendor read-write, commits over the ADB shell, then closes it read-only", async () => {
-  const { result, steps, events } = await installN3({ session: { running: true, info: "healthy=1" } });
+test("N3 stages only the receiver bins and fonts, launches analog_view, no /vendor or SELinux", async () => {
+  const { result, steps, sh, pushed } = await installN3Ram(true);
   assert.equal(result.ok, true);
   assert.equal(steps.at(-1), "finish");
-  const rw = events.indexOf("remount:rw");
-  const commit = events.findIndex(e => e.startsWith("tgd:commit"));
-  const start = events.findIndex(e => e.includes("start --detach"));
-  assert.ok(events.indexOf("permissive") < events.indexOf("upload"), "SELinux is prepared before upload");
-  assert.ok(events.indexOf("permissive") < rw, "SELinux is prepared before /vendor is opened");
-  assert.ok(rw >= 0 && rw < commit, "/vendor opened read-write before the commit");
-  assert.ok(commit >= 0 && commit < start, "commit runs over the ADB shell, before the start");
-  assert.equal(events.at(-1), "remount:ro", "/vendor is left read-only");
-  assert.ok(!events.some(e => /setenforce/.test(e)), "the denied setenforce route is never used");
+  assert.equal(result.dir, "/data/raven/ram");
+  // staged: the mod bins and assets and the fonts; never bin/tgd or the core .so (the /vendor payload)
+  assert.ok(pushed.includes("/data/raven/ram/mods/twotoz_analog/bin/analog_view"));
+  assert.ok(pushed.includes("/data/raven/ram/mods/twotoz_analog/bin/rk_analogd"));
+  assert.ok(pushed.includes("/data/raven/ram/lib/ui/body.tgf"));
+  assert.ok(pushed.includes("/data/raven/ram/version"));
+  assert.ok(!pushed.some(p => /\/bin\/tgd$|core\/display\.so$/.test(p)), "the /vendor install payload is not staged");
+  // the viewer is launched from /data with the font dir and detached
+  assert.ok(sh.some(c => /TG_UI_FONTS=.*\/data\/raven\/ram\/lib\/ui.* setsid .*\/data\/raven\/ram\/mods\/twotoz_analog\/bin\/analog_view/.test(c)));
+  assert.ok(sh.some(c => /chmod 755 .*analog_view.* .*rk_analogd/.test(c)));
+  assert.equal(sh[0], "stop", "any earlier trial is stopped first");
+  // nothing touches /vendor, a remount or SELinux
+  assert.ok(!sh.some(c => /\/vendor|remount|setenforce|devmem|tgd commit/.test(c)));
 });
 
-test("N3 install stops before upload and /vendor when the guarded devmem preparation fails", async () => {
-  const { thrown, events } = await installN3({ session: { running: true, info: "healthy=1" } }, { permissive: false });
-  assert.match(thrown.message, /could not be made permissive/);
-  assert.deepEqual(events, ["permissive"]);
-});
-
-test("N3 install always restores /vendor read-only, even when health fails", async () => {
-  const { result, events } = await installN3({ last_crash: "signal 11" });
+test("N3 reports the viewer log and stops when analog_view does not come up", async () => {
+  const { result, steps, sh, logs } = await installN3Ram(false);
   assert.equal(result.ok, false);
-  assert.equal(events.at(-1), "remount:ro");
+  assert.match(result.error, /did not come up/);
+  assert.ok(steps.includes("health"));
+  assert.ok(sh.some(c => /view\.log/.test(c)), "the viewer log is read for the reason");
+  assert.equal(sh.at(-1), "stop", "a failed start is cleaned up");
+  assert.ok(logs.length);
 });
 
-test("N3 commit failure surfaces tgd's own error and closes /vendor, instead of a blind health timeout", async () => {
-  // su:s0 could not write/label /vendor: the staged tgd exits non-zero with its reason, which the
-  // ADB shell gives us directly — no 90 s health timeout with tgd missing from /vendor.
-  const { thrown, steps, events } = await installN3({ session: { running: true, info: "healthy=1" } },
-    { commitError: "cannot remount /vendor read-write" });
-  assert.match(thrown.message, /tgd commit: cannot remount \/vendor read-write/);
-  assert.ok(!steps.includes("health"), "it never reaches the health wait on a failed commit");
-  assert.equal(events.at(-1), "remount:ro", "/vendor is still closed read-only after a failed commit");
-});
-
-test("N3 rollback runs over the service lane when a previous version was present", async () => {
-  const { result, events } = await installN3({ last_crash: "signal 11" },
-    { before: { dir: "v-old", session: { running: true, info: "" } } });
-  assert.equal(result.ok, false);
-  assert.equal(result.rolledBack, true);
-  assert.ok(events.some(e => e.includes("rollback")), "rollback ran over the service lane");
-  assert.equal(events.at(-1), "remount:ro");
-});
-
-test("N3 install warns, retries, and does not fail when /vendor can't be returned to read-only", async () => {
-  const { result, events, logs } = await installN3({ session: { running: true, info: "healthy=1" } }, { roOk: false });
-  assert.equal(result.ok, true, "a healthy install is not failed by a flaky ro read-back");
-  assert.ok(logs.some(l => /WARNING/.test(l) && /read-only/.test(l)), "it warns that /vendor is still writable");
-  assert.equal(events.filter(e => e === "remount:ro").length, 2, "the ro remount is retried once");
+test("N3 refuses a build without a RAM-daemon descriptor", async () => {
+  const { thrown } = await installN3Ram(true, { ram: null });
+  assert.match(thrown.message, /no N3 RAM-daemon descriptor/);
 });

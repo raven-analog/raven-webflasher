@@ -20,6 +20,24 @@ export const RAVEN = {
   treeMode: "0771",
 } as const;
 
+/** N3 RAM-daemon runtime (raven-analog/raven ram_descriptor): RAVEN on the N3 is never installed
+ *  into /vendor (its Enforcing policy forbids it and offers no permissive toggle). The flasher
+ *  stages the receiver bins on /data and launches them under the root ADB shell; analog_view draws
+ *  VIDEO0 itself. These stable defaults let `state` detect a running trial before a build (whose
+ *  own `ram` descriptor is authoritative) has been chosen. */
+export const RAVEN_N3 = {
+  root: "/data/raven/ram",
+  dataRoot: "/data/raven",
+  run: "/data/raven/run",
+  ipc: "/data/raven/run/raven-analog",
+  status: "/data/raven/run/raven-analog/analog.status",
+  version: "/data/raven/ram/version",
+  entry: "mods/twotoz_analog/bin/analog_view",
+  daemon: "mods/twotoz_analog/bin/rk_analogd",
+  fonts: "lib/ui",
+  process: "analog_view",
+} as const;
+
 /** Other mod platforms for DJI Goggles 3 (functional paths on the goggles). */
 export const OTHERS = {
   tinkerglassTgd: "/vendor/tinkerglass/current/bin/tgd",

@@ -67,7 +67,7 @@ test("isRootContext recognizes only a root domain", () => {
   assert.ok(!isRootContext({ mode: "unknown", code: null, out: "" }));
 });
 
-test("N3 state is ready under Enforcing with a root shell and service lane; SELinux is only read", async () => {
+test("N3 state is ready under Enforcing with a root shell alone; SELinux is only read", async () => {
   const calls = [];
   const g = new RealGoggles();
   g.need = () => ({ usb: {}, sh: async cmd => {
@@ -121,46 +121,6 @@ test("guarded host devmem preparation skips unknown words and never writes an un
   assert.ok(!calls.some(cmd => / 8 0x00$/.test(cmd)), "no enforce byte was written");
 });
 
-test("N3 guarded devmem runs in dji_services and verifies the word there", async () => {
-  const calls = [];
-  let word = "0x01000100";
-  const g = new RealGoggles();
-  g.serviceCapture = async cmd => { calls.push("capture:" + cmd); return { out: word, err: "" }; };
-  g.service = async cmd => { calls.push("service:" + cmd); word = "0x01000000"; };
-  assert.equal(await g.makeN3Permissive(), true);
-  assert.deepEqual(calls, [
-    "capture:busybox devmem 0x17b6648 32",
-    "service:busybox devmem 0x17b6649 8 0x00",
-    "capture:busybox devmem 0x17b6648 32",
-  ]);
-});
-
-test("N3 service capture keeps the lane command short and separates stdout from stderr", async () => {
-  const g = new RealGoggles();
-  let lane = "", adb = "";
-  g.need = () => ({ usb: {}, sh: async cmd => {
-    adb = cmd;
-    return { code: 0, out: "0x01000100\n@@RAVEN_STDERR@@\nwarning\n" };
-  } });
-  g.n3Service = async (_usb, cmd) => { lane = cmd; return { reply: 0xe8 }; };
-  assert.deepEqual(await g.serviceCapture("busybox devmem 0x17b6648 32"),
-    { out: "0x01000100", err: "warning" });
-  assert.ok(lane.length < 122, `lane command is ${lane.length} bytes`);
-  assert.match(lane, /^busybox devmem 0x17b6648 32 >\/data\/dji\/\.rd[a-z0-9]+o 2>\/data\/dji\/\.rd[a-z0-9]+e$/);
-  assert.match(adb, /@@RAVEN_STDERR@@/);
-  assert.match(adb, /rm -f/);
-});
-
-test("N3 dji_services probe reports both rejected addresses and never writes blindly", async () => {
-  const calls = [], logs = [];
-  const g = new RealGoggles();
-  g.serviceCapture = async cmd => { calls.push(cmd); return { out: "", err: "devmem: Permission denied" }; };
-  g.service = async cmd => { throw new Error(`unexpected write: ${cmd}`); };
-  assert.equal(await g.makeN3Permissive(s => logs.push(s)), false);
-  assert.deepEqual(calls, ["busybox devmem 0x17b6648 32", "busybox devmem 0x17e6888 32"]);
-  assert.ok(logs.every(s => /Permission denied/.test(s)));
-});
-
 test("N3 state is not ready without a root shell, and names the reason", async () => {
   const g = new RealGoggles();
   g.need = () => ({ usb: {}, sh: async cmd => {
@@ -175,18 +135,23 @@ test("N3 state is not ready without a root shell, and names the reason", async (
   assert.match(st.readyReason, /root ADB shell/);
 });
 
-test("N3 state is not ready without the service lane", async () => {
+test("N3 state reports a running RAM trial from the daemon, not from /vendor", async () => {
   const g = new RealGoggles();
-  g.need = () => ({ usb: undefined, sh: async cmd => {
+  g.need = () => ({ usb: {}, sh: async cmd => {
     if (cmd === IDENTITY_QUERY) return { code: 0, out: N3_ID };
     if (cmd === SELINUX_QUERY) return { code: 1, out: "Permission denied\n" };
     if (cmd === SHELL_ID) return { code: 0, out: "uid=0(root) gid=0(root)\n" };
     if (cmd === SHELL_CONTEXT) return { code: 0, out: "u:r:su:s0\n" };
+    if (/pidof analog_view/.test(cmd)) return { code: 0, out: "up\n" };   // our viewer is running
+    if (/cat \/data\/raven\/ram\/version/.test(cmd)) return { code: 0, out: "v0.1.7-abc1234\n" };
     return { code: 0, out: PROBE_OUT };
   } });
   const st = await g.state();
-  assert.equal(st.ready, false);
-  assert.match(st.readyReason, /service lane/);
+  assert.equal(st.ready, true);
+  assert.equal(st.running, true);
+  assert.equal(st.ram, true, "the N3 runtime is RAM only");
+  assert.equal(st.raven, "v0.1.7-abc1234");
+  assert.equal(st.bootStartPossible, false, "boot start is never offered on the N3");
 });
 
 test("run is blocked when the goggles are not ready, surfacing the reason and diagnostics", async () => {

@@ -16,6 +16,23 @@ export interface Build {
   firmware: string[];
   /** the standalone package (RAVEN with its own runtime), the one this flasher installs */
   standalone?: { size: number; sha256: string; url: string };
+  /** N3 only: how to run the package as a non-persistent RAM-daemon trial from /data, with no
+   *  /vendor install and no SELinux toggle (raven-analog/raven ram_descriptor). The flasher stages
+   *  the `push` prefixes from the package onto `root`, then launches `entry` under the root ADB
+   *  shell; it loads the Sparrow2 hook on-device, starts the daemon and draws VIDEO0 itself. */
+  ram?: RamDescriptor;
+}
+
+export interface RamDescriptor {
+  root: string;          // the /data stage root the flasher owns (e.g. /data/raven/ram)
+  data_root: string;     // what a full teardown removes (e.g. /data/raven)
+  run_root: string;      // the writable run root to create (e.g. /data/raven/run)
+  ipc: string;           // the receiver IPC dir (status, canvas) under run_root
+  push: string[];        // package path prefixes to stage onto root (e.g. mods/…/, lib/ui/)
+  entry: string;         // the binary to launch, relative to root (analog_view)
+  daemon: string;        // the receiver daemon, relative to root (rk_analogd)
+  fonts: string;         // the UI font dir relative to root, passed as TG_UI_FONTS
+  args: string[];        // launch arguments for entry
 }
 
 /** A downloaded, checked build. */
