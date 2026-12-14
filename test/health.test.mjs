@@ -41,7 +41,7 @@ test("only a healthy session advances to finish and arms boot", async () => {
 
 // N3: SELinux stays Enforcing, so the /vendor writes run over the dji_services service lane
 // (g.service), bracketed by a su:s0 remount of /vendor (g.remount). The two-domain install.
-async function installN3(after, { before, target = "vendor", roOk = true,
+async function installN3(after, { before, target = "vendor", roOk = true, laneWritable = true,
   commit = { rc: 0, out: '{"ok":true,"dir":"test"}' } } = {}) {
   const g = new RealGoggles();
   const steps = [], events = [], logs = [];
@@ -49,11 +49,14 @@ async function installN3(after, { before, target = "vendor", roOk = true,
   g.upload = async () => { events.push("upload"); };
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.status = async () => before ?? { last_crash: "old crash" };
-  // The ADB (su:s0) shell. It reads back the service-lane result sentinels: the commit's exit code
-  // and its combined output (tgd's JSON), the way the real two-domain install recovers them.
+  // The ADB (su:s0) shell. It reads back the service-lane sentinels: first the writable-dir probe
+  // (serviceBase picks the first dir it can read a marker from — /data/dji here), then the commit's
+  // exit code and its combined output (tgd's JSON), the way the real two-domain install recovers them.
   g.need = () => ({ usb: {}, sh: async (cmd = "") => {
-    if (/^cat /.test(cmd.trim()) && /raven_svc\.rc/.test(cmd)) return { code: 0, out: String(commit.rc) + "\n" };
-    if (/^cat /.test(cmd.trim()) && /raven_svc\.out/.test(cmd)) return { code: 0, out: commit.out };
+    const c = cmd.trim();
+    if (/^cat /.test(c) && /\.raven_svc\.wt/.test(c)) return { code: 0, out: laneWritable && /\/data\/dji\//.test(c) ? "4321\n" : "" };
+    if (/^cat /.test(c) && /\.raven_svc\.rc/.test(c)) return { code: 0, out: String(commit.rc) + "\n" };
+    if (/^cat /.test(c) && /\.raven_svc\.out/.test(c)) return { code: 0, out: commit.out };
     return { code: 0, out: "" };
   } });
   g.service = async cmd => { events.push("service:" + cmd); };
@@ -106,6 +109,22 @@ test("N3 commit that processed but wrote no exit code is treated as not having r
     { commit: { rc: "", out: "" } });   // sentinel never written: lane processed, command did not run
   assert.match(thrown.message, /no exit code/);
   assert.match(thrown.message, /tgd commit/);
+});
+
+test("N3 writes the result sentinel to a dir the service lane can actually write", async () => {
+  // /data/local/tmp (shell_data_file) is denied to dji_services; the lane result must land in a dir
+  // it can write (here /data/dji, DJI's core_data_file_type), read back over ADB.
+  const { result, events } = await installN3({ session: { running: true, info: "healthy=1" } });
+  assert.equal(result.ok, true);
+  assert.ok(events.some(e => /\.raven_svc\.(out|rc)/.test(e) && /\/data\/dji\//.test(e)),
+    "the commit's output/exit sentinel is under a lane-writable dir, not /data/local/tmp");
+  assert.ok(!events.some(e => /\/data\/local\/tmp\//.test(e)), "nothing relies on /data/local/tmp");
+});
+
+test("N3 install fails clearly when the service lane can write nowhere readable", async () => {
+  const { thrown } = await installN3({ session: { running: true, info: "healthy=1" } }, { laneWritable: false });
+  assert.match(thrown.message, /could not write any readable location/);
+  assert.match(thrown.message, /cannot use the service lane/);
 });
 
 test("N3 rollback runs over the service lane when a previous version was present", async () => {

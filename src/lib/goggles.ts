@@ -83,11 +83,19 @@ const START_GRACE_MS = 5000;
 const N3_START_GRACE_MS = 20_000;
 // N3 service-lane result capture. The log-export lane only confirms it processed the injected
 // string (0xe8/0x00), never the command's own exit; so a command writes its combined output and
-// `$?` to these sentinels in /data/local/tmp (dji_services can write there, as OpenN3Display does)
-// and the ADB shell (su:s0) reads them back. This is how we learn a /vendor write actually landed —
-// the way OpenDJI's rce_cmd recovers an exit code — instead of marching on blind.
-const SVC_OUT = "/data/local/tmp/raven_svc.out";
-const SVC_RC = "/data/local/tmp/raven_svc.rc";
+// `$?` to a sentinel that the ADB shell (su:s0) reads back — the way OpenDJI's rce_cmd recovers an
+// exit code, instead of marching on blind.
+//
+// The sentinel dir must be writable by the lane's domain, u:r:dji_services:s0. That rules out
+// /data/local/tmp (shell_data_file: dji_services is denied). We probe these in order and keep the
+// first the lane can actually write (confirmed by reading it back over ADB): /data/dji is DJI's own
+// core_data_file_type (dji_domain has full rights, per the runtime's contract note), then the
+// upload stage, then the boot-trigger cache. If none is writable, the lane cannot deliver files on
+// this device and we say so rather than guess.
+const SVC_DIRS = ["/data/dji", "/data/raven/stage", "/cache/upgrade_test"];
+const SVC_OUT_NAME = ".raven_svc.out";
+const SVC_RC_NAME = ".raven_svc.rc";
+const SVC_PROBE_NAME = ".raven_svc.wt";
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -110,6 +118,7 @@ export class RealGoggles implements Goggles {
   readonly mock = false;
   private dev?: GogglesAdb;
   private lastSelinux?: SelinuxCheck;
+  private svcBase?: string;   // the sentinel dir the service lane can write (serviceBase), per connection
   private adbOpts: AdbOpts;
   enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
   n3Service: typeof runN3ServiceCommand = runN3ServiceCommand;   // dji_services write lane (tests replace it)
@@ -159,6 +168,7 @@ export class RealGoggles implements Goggles {
   async connect(log: (s: string) => void = () => {}, route: Route = "G3") {
     await this.dev?.close();
     this.lastSelinux = undefined;
+    this.svcBase = undefined;
     this.dev = await this.link(false, route, log);
   }
 
@@ -197,33 +207,54 @@ export class RealGoggles implements Goggles {
     if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
   }
 
-  /** Run a command over the service lane and recover its real combined output and exit code. The
-   *  command's stdout/stderr and `$?` go to the /data/local/tmp sentinels, read back over ADB; the
-   *  lane's "processed" reply alone never told us whether the command itself worked. Throws only
-   *  when the lane refuses or when no exit code can be read back (the command never ran). */
-  private async serviceRun(cmd: string): Promise<{ rc: number; out: string }> {
+  /** The first sentinel dir the service lane can actually write, confirmed by reading it back over
+   *  ADB (su:s0). Cached per connection. Throws when the lane can write none of them — then it
+   *  cannot deliver files on this device at all, which is itself the finding. */
+  private async serviceBase(log: (s: string) => void): Promise<string> {
+    if (this.svcBase) return this.svcBase;
     const dev = this.need();
-    await dev.sh(`rm -f ${SVC_OUT} ${SVC_RC}`);
-    await this.service(`{ ${cmd} ; } >${SVC_OUT} 2>&1; echo $? >${SVC_RC}`);
+    // one lane round trip stamps a marker (its shell PID) into every candidate, failures ignored
+    await this.service(SVC_DIRS.map((d) => `echo $$ >${d}/${SVC_PROBE_NAME} 2>/dev/null`).join("; "));
+    for (const d of SVC_DIRS) {
+      const probe = `${d}/${SVC_PROBE_NAME}`;
+      const got = (await dev.sh(`cat ${probe} 2>/dev/null`)).out.trim();
+      await dev.sh(`rm -f ${probe} 2>/dev/null`);
+      if (/^\d+$/.test(got)) { this.svcBase = d; log(`service lane writes ${d}`); return d; }
+    }
+    throw new Error(
+      "the N3 service lane could not write any readable location (" + SVC_DIRS.join(", ") + "): " +
+      "dji_services cannot deliver files on this device, so the install cannot use the service lane here.");
+  }
+
+  /** Run a command over the service lane and recover its real combined output and exit code. The
+   *  command's stdout/stderr and `$?` go to a sentinel the lane can write (serviceBase), read back
+   *  over ADB; the lane's "processed" reply alone never told us whether the command itself worked.
+   *  Throws when the lane refuses, cannot deliver files, or no exit code can be read back. */
+  private async serviceRun(cmd: string, log: (s: string) => void): Promise<{ rc: number; out: string }> {
+    const dev = this.need();
+    const base = await this.serviceBase(log);
+    const outPath = `${base}/${SVC_OUT_NAME}`, rcPath = `${base}/${SVC_RC_NAME}`;
+    await dev.sh(`rm -f ${outPath} ${rcPath}`);
+    await this.service(`{ ${cmd} ; } >${outPath} 2>&1; echo $? >${rcPath}`);
     let rc: number | null = null;
     for (let i = 0; i < 6 && rc === null; i++) {
-      const v = (await dev.sh(`cat ${SVC_RC} 2>/dev/null`)).out.trim();
+      const v = (await dev.sh(`cat ${rcPath} 2>/dev/null`)).out.trim();
       if (/^-?\d+$/.test(v)) rc = parseInt(v, 10);
       else await wait(300);
     }
-    const out = (await dev.sh(`cat ${SVC_OUT} 2>/dev/null`)).out;
+    const out = (await dev.sh(`cat ${outPath} 2>/dev/null`)).out;
     if (rc === null) throw new Error(
-      `the N3 service command gave no exit code — the lane processed the request but ${SVC_RC} was ` +
-      `not written (dji_services may be denied, or the command did not run). Output: ${out.trim().slice(-300) || "(none)"}`);
+      `the N3 service command gave no exit code — the lane processed the request but ${rcPath} was ` +
+      `not written (the command did not run, or exited before the redirect). Output: ${out.trim().slice(-300) || "(none)"}`);
     return { rc, out };
   }
 
   /** A staged/installed tgd command over the service lane, verified like `this.tgd()` on the G3:
    *  parses tgd's JSON and throws tgd's own error when it failed, instead of proceeding from a
    *  blind lane into a health timeout. */
-  private async serviceTgd(label: string, cmd: string): Promise<Record<string, unknown>> {
+  private async serviceTgd(label: string, cmd: string, log: (s: string) => void): Promise<Record<string, unknown>> {
     let rc: number, out: string;
-    try { ({ rc, out } = await this.serviceRun(cmd)); }
+    try { ({ rc, out } = await this.serviceRun(cmd, log)); }
     catch (e) { throw new Error(`tgd ${label}: ${e instanceof Error ? e.message : e}`); }
     const j = parseJson(out);
     if (rc !== 0 || !j || j.ok !== true) {
@@ -408,7 +439,7 @@ export class RealGoggles implements Goggles {
       await this.openVendor(); open = true;
       // Verified over the lane: if the /vendor write is denied (the N3's open question), tgd's own
       // error surfaces here — not 90 s later as a bare health timeout with tgd missing from /vendor.
-      const commit = await this.serviceTgd("commit", `${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`);
+      const commit = await this.serviceTgd("commit", `${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`, log);
       log(`committed ${typeof commit.dir === "string" ? commit.dir : pkg.dir}`);
       await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3 two-domain)`)} >/dev/null 2>&1`);
 
