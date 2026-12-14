@@ -38,11 +38,12 @@ export function fakeGoggles({ adb = false, name = "zv300 gl Ver.A", firmware = "
   };
   const d = {
     vendorId: 0x2ca3, productName: "fake", serialNumber: "FAKE",
-    configurations: [{ configurationValue: 1, interfaces }], configuration: null, closed: 0,
-    async open() {},
-    async close() { d.closed++; },
+    configurations: [{ configurationValue: 1, interfaces }], configuration: null, closed: 0, opened: false,
+    async open() { d.opened = true; },
+    async close() { d.closed++; d.opened = false; },
     async selectConfiguration(n) { d.configuration = d.configurations.find((c) => c.configurationValue === n); },
     async claimInterface(n) { d.configuration.interfaces.find((i) => i.interfaceNumber === n).claimed = true; },
+    async releaseInterface(n) { d.configuration.interfaces.find((i) => i.interfaceNumber === n).claimed = false; },
     async transferOut(_, data) {
       const raw = bytes(data), f = parseAll(raw)[0];
       wire.push(raw); sent.push(f);

@@ -5,6 +5,11 @@ export const N3_SETENFORCE = "setenforce 0 2>&1";
 export const SHELL_ID = "id 2>&1";
 export const SHELL_CONTEXT = "id -Z 2>&1";
 interface CommandResult { code: number | null; out: string; error?: string }
+export interface ServicePreparation {
+  reply: number | null;
+  error?: string;
+  before: { mode: SelinuxCheck["mode"]; code: number | null; out: string };
+}
 export interface SelinuxCheck {
   mode: "Permissive" | "Enforcing" | "Disabled" | "unknown";
   code: number | null;
@@ -15,6 +20,7 @@ export interface SelinuxCheck {
     identity: CommandResult;
     context: CommandResult;
   };
+  servicePreparation?: ServicePreparation;
 }
 
 /** Read-only observation. A denied or failed query cannot establish the mode. */
@@ -72,6 +78,12 @@ export function selinuxDetails(check: SelinuxCheck): string {
       `Preparation exit code: ${check.preparation.code ?? "unavailable"}`,
       `Preparation output: ${check.preparation.out || "(empty)"}`,
       ...(check.preparation.error ? [`Preparation error: ${check.preparation.error}`] : []),
+    ] : []),
+    ...(check.servicePreparation ? [
+      `N3 service preparation before: ${check.servicePreparation.before.mode}`,
+      "N3 service preparation command: setenforce 0 (dji_services)",
+      `N3 service reply: ${check.servicePreparation.reply === null ? "unavailable" : `0x${check.servicePreparation.reply.toString(16).padStart(2, "0")}`}`,
+      ...(check.servicePreparation.error ? [`N3 service error: ${check.servicePreparation.error}`] : []),
     ] : []),
   ].join("\n");
 }

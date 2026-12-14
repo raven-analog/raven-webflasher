@@ -1,13 +1,14 @@
 // The two routes that turn ADB on, against a scripted fake of the USB service lane.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { enableAdb } from "../src/lib/usb-enable.ts";
-import { blackboxPlan, enablePlan } from "../src/lib/duml.ts";
+import { enableAdb, prepareN3SelinuxOverService } from "../src/lib/usb-enable.ts";
+import { blackboxPlan, blackboxPrepare, enablePlan } from "../src/lib/duml.ts";
 import { clientString, fakeGoggles, fails, n3Goggles, run } from "./lane-fake.mjs";
 
 const HANDSHAKE = enablePlan().handshake.length;
 const MODULES = [0x1f, 0x5c, 0x9c, 0x9c, ...Array(24).fill(0xbc)];   // who the handshake talks to
 const N3_ENABLE = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
+const N3_PREPARE = "foo;setenforce 0";
 const G3 = { name: "zv902 gl Ver.04", firmware: "01.00.1600" };
 const enable = (g, route, log = () => {}) => enableAdb(log, { device: g.d, usb: g.usb, route });
 
@@ -16,6 +17,34 @@ test("ADB already on: nothing is sent", async t => {
   assert.equal(await run(t, enable(g, "auto", (s) => log.push(s))), "already");
   assert.equal(g.wire.length, 0);
   assert.ok(log.includes("ADB is already on"));
+});
+
+test("existing N3 ADB uses the service lane for SELinux only", async t => {
+  const g = fakeGoggles({ adb: true, onEnable: (f, reply) => reply(Uint8Array.of(0x00)) });
+  await g.d.open();
+  await g.d.selectConfiguration(1);
+  assert.deepEqual(await run(t, prepareN3SelinuxOverService(g.d)), { reply: 0x00 });
+  assert.equal(g.wire.length, 1);
+  assert.deepEqual([...g.wire[0]], [...blackboxPrepare()]);
+  assert.equal(clientString(g.sent[0]), N3_PREPARE);
+  assert.equal(g.sent[0].seq, 0xe002);
+  assert.equal(g.d.configuration.interfaces.find(i => i.interfaceNumber === 4).claimed, false);
+  assert.equal(g.d.closed, 0, "the active ADB USB device stays open");
+  assert.ok(!clientString(g.sent[0]).includes("sys.usb.config"), "USB configuration is untouched");
+});
+
+test("existing N3 service preparation reports missing, busy and denied routes", async t => {
+  const missing = fakeGoggles({ adb: true });
+  missing.d.configurations[0].interfaces = missing.d.configurations[0].interfaces.filter(i => i.interfaceNumber !== 4);
+  assert.match((await prepareN3SelinuxOverService(missing.d)).error, /service interface is not present/);
+
+  for (const [reply, message] of [[0xd7, /busy/], [0xe8, /failed \(answer e8\)/]]) {
+    const g = fakeGoggles({ adb: true, onEnable: (f, answer) => answer(Uint8Array.of(reply)) });
+    const result = await run(t, prepareN3SelinuxOverService(g.d));
+    assert.equal(result.reply, reply);
+    assert.match(result.error, message);
+    assert.equal(g.d.configuration.interfaces.find(i => i.interfaceNumber === 4).claimed, false);
+  }
 });
 
 test("N3 on 01.00.0900: the lane names it, the export is asked first, then the enable drops the bus", async t => {

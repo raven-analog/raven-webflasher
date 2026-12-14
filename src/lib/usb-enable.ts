@@ -3,7 +3,7 @@
 // Two routes, one per model, and the lane's own answers to the handshake say which model it is
 // before ADB is on: the G3 takes a service command, the N3 (firmware 01.00.0900 only) its
 // stock log export (duml.ts).
-import { blackboxPlan, enableCandidates, enablePlan, parseAll, type Parsed } from "./duml.ts";
+import { blackboxPlan, blackboxPrepare, enableCandidates, enablePlan, parseAll, type Parsed } from "./duml.ts";
 import { identifyLane, models, type Route } from "./models.ts";
 
 export const DJI_VID = 0x2ca3;
@@ -88,6 +88,38 @@ export interface EnableOpts {
    *  G3 or N3: the page's choice, also when the lane reports the other model. */
   route?: Route;
   usb?: USB;                // another WebUSB (tests)
+}
+
+export interface N3ServicePreparation {
+  reply: number | null;
+  error?: string;
+}
+
+/** Run only the N3 SELinux preparation in dji_services on an already-connected device.
+ *  ADB and its USB configuration stay untouched; the caller verifies the result over ADB. */
+export async function prepareN3SelinuxOverService(device: USBDevice): Promise<N3ServicePreparation> {
+  await device.open();
+  if (!device.configuration) await device.selectConfiguration(1);
+  const lane = findLane(device);
+  if (!lane) return { reply: null, error: "The N3 service interface is not present while ADB is on." };
+  try {
+    await device.claimInterface(lane.iface);
+  } catch (e) {
+    return { reply: null, error: `The N3 service interface could not be opened (${e instanceof Error ? e.message : e}).` };
+  }
+  try {
+    const read = laneReader(device, lane.in);
+    await device.transferOut(lane.out, blackboxPrepare() as BufferSource);
+    const reply = (await answer(read, 1500, 0x19, 0x31).catch(() => undefined))?.[0];
+    if (reply === undefined) return { reply: null, error: "The N3 service preparation did not answer." };
+    if (reply === 0xd7) return { reply, error: "The N3 log export is busy." };
+    if (reply !== 0x00) return { reply, error: `The N3 service preparation failed (answer ${hex(reply)}).` };
+    return { reply };
+  } catch (e) {
+    return { reply: null, error: e instanceof Error ? e.message : String(e) };
+  } finally {
+    await device.releaseInterface(lane.iface).catch(() => {});
+  }
 }
 
 /** The N3 route: ask the stock log export, then have it switch ADB on. */

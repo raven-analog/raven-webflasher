@@ -153,6 +153,46 @@ test("reported N3 query denial attempts preparation and only verified Permissive
   }
 });
 
+test("N3 su:s0 denial falls back to dji_services and verifies Permissive", async () => {
+  const calls = [];
+  let prepared = false, serviceCalls = 0;
+  const g = new RealGoggles();
+  g.need = () => ({ usb: {}, sh: async cmd => {
+    calls.push(cmd);
+    if (cmd === IDENTITY_QUERY) return { code: 0, out: "e3t_zv300\ne3t\n29024\n\n" };
+    if (cmd === SELINUX_QUERY) return prepared ? { code: 0, out: "Permissive\n" } : { code: 1, out: deniedOutput };
+    if (cmd === SHELL_ID) return { code: 0, out: "uid=0(root) context=u:r:su:s0\n" };
+    if (cmd === SHELL_CONTEXT) return { code: 0, out: "u:r:su:s0\n" };
+    if (cmd === N3_SETENFORCE) return { code: 1, out: "setenforce: Permission denied\n" };
+    return { code: 0, out: "@@RAVEN_OFF\n@@TG_OFF\n@@USB\nnormal\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n@@END" };
+  } });
+  g.prepareN3Service = async () => { serviceCalls++; prepared = true; return { reply: 0x00 }; };
+
+  const state = await g.state();
+  assert.equal(serviceCalls, 1);
+  assert.equal(state.permissive, true);
+  assert.equal(state.selinux.mode, "Permissive");
+  assert.equal(state.selinux.servicePreparation.reply, 0x00);
+  assert.equal(state.selinux.servicePreparation.before.mode, "unknown");
+  assert.match(selinuxDetails(state.selinux), /setenforce 0 \(dji_services\)/);
+  assert.match(selinuxDetails(state.selinux), /N3 service reply: 0x00/);
+});
+
+test("N3 service preparation never unblocks without verified Permissive readback", async () => {
+  const g = new RealGoggles();
+  g.need = () => ({ usb: {}, sh: async cmd => {
+    if (cmd === IDENTITY_QUERY) return { code: 0, out: "e3t_zv300\ne3t\n29024\n\n" };
+    if (cmd === SELINUX_QUERY) return { code: 1, out: deniedOutput };
+    if (cmd === SHELL_CONTEXT) return { code: 0, out: "u:r:su:s0\n" };
+    return { code: 1, out: "Permission denied\n" };
+  } });
+  g.prepareN3Service = async () => ({ reply: 0x00 });
+  const state = await g.state();
+  assert.equal(state.permissive, false);
+  assert.equal(state.selinux.mode, "unknown");
+  assert.equal(state.selinux.servicePreparation.reply, 0x00);
+});
+
 test("unknown without a valid denied response does not trigger preparation", async () => {
   for (const result of [{ code: -1, out: deniedOutput }, { code: 1, out: "I/O error" }, new Error("USB disconnected")]) {
     const calls = [];

@@ -8,7 +8,7 @@
 import { compatible, identify, IDENTITY_QUERY, models, type Identity, type Route } from "./models.ts";
 import type { Bundle } from "./builds.ts";
 import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
-import { enableAdb as enableAdbOverUsb } from "./usb-enable.ts";
+import { enableAdb as enableAdbOverUsb, prepareN3SelinuxOverService } from "./usb-enable.ts";
 import { PROBE, RAVEN, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package } from "./package.ts";
 import { prepareN3Selinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
@@ -91,6 +91,7 @@ export class RealGoggles implements Goggles {
   private lastSelinux?: SelinuxCheck;
   private adbOpts: AdbOpts;
   enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
+  prepareN3Service: typeof prepareN3SelinuxOverService = prepareN3SelinuxOverService;
   private pkgs = new Map<string, Package>();
   constructor(adbOpts: AdbOpts = {}) { this.adbOpts = adbOpts; }
 
@@ -191,6 +192,13 @@ export class RealGoggles implements Goggles {
     let permissive: boolean;
     if (id.model === "N3") {
       this.lastSelinux = await prepareN3Selinux((cmd) => dev.sh(cmd));
+      const context = this.lastSelinux.preparation?.context.out ?? "";
+      if (this.lastSelinux.mode !== "Permissive" && /su:s0/.test(context) && dev.usb) {
+        const before = { mode: this.lastSelinux.mode, code: this.lastSelinux.code, out: this.lastSelinux.out };
+        const preparation = this.lastSelinux.preparation;
+        const servicePreparation = { ...await this.prepareN3Service(dev.usb), before };
+        this.lastSelinux = { ...await readSelinux((cmd) => dev.sh(cmd)), preparation, servicePreparation };
+      }
       permissive = this.lastSelinux.mode === "Permissive";
     } else {
       permissive = await this.makePermissive();

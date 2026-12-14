@@ -120,16 +120,21 @@ export function enablePlan(adbCmd = 0x64): { handshake: Uint8Array[]; enable: Ui
 // (goggles.ts makePermissive). Reported by LAP87/OpenDJI findings for N3 fw 0900; not yet verified
 // on Recked hardware. Without it the returning adb session is enforcing and the installer blocks.
 const N3_ADB = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
+const N3_PREPARE = "foo;setenforce 0";
+
+function blackboxFrame(seq: number, s: string): Uint8Array {
+  const b = Array.from(s, (c) => c.charCodeAt(0));
+  if (b.length > 254) throw new Error("log export client string too long");
+  return pack({ sender: 0x0a, receiver: 0x5d, seq, flags: 0x40, cmdset: 0x19, cmd: 0x31,
+    payload: u8(0x01, 0x02, 0x00, b.length, ...b, 0x00) });
+}
 
 /** The N3 route: `probe` only asks whether the export answers (it did, and found nothing: e8;
  *  later N3 firmware has it refuse this string), `enable` has it switch ADB on. Payload
  *  01 02 00 <len> <client string> 00. */
 export function blackboxPlan(): { probe: Uint8Array; enable: Uint8Array } {
-  const frame = (seq: number, s: string) => {
-    const b = Array.from(s, (c) => c.charCodeAt(0));
-    if (b.length > 254) throw new Error("log export client string too long");
-    return pack({ sender: 0x0a, receiver: 0x5d, seq, flags: 0x40, cmdset: 0x19, cmd: 0x31,
-      payload: u8(0x01, 0x02, 0x00, b.length, ...b, 0x00) });
-  };
-  return { probe: frame(0xe000, "foo"), enable: frame(0xe001, N3_ADB) };
+  return { probe: blackboxFrame(0xe000, "foo"), enable: blackboxFrame(0xe001, N3_ADB) };
 }
+
+/** Prepare SELinux from dji_services without changing ADB or the USB configuration. */
+export const blackboxPrepare = () => blackboxFrame(0xe002, N3_PREPARE);
