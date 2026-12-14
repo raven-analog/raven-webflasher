@@ -41,14 +41,21 @@ test("only a healthy session advances to finish and arms boot", async () => {
 
 // N3: SELinux stays Enforcing, so the /vendor writes run over the dji_services service lane
 // (g.service), bracketed by a su:s0 remount of /vendor (g.remount). The two-domain install.
-async function installN3(after, { before, target = "vendor", roOk = true } = {}) {
+async function installN3(after, { before, target = "vendor", roOk = true,
+  commit = { rc: 0, out: '{"ok":true,"dir":"test"}' } } = {}) {
   const g = new RealGoggles();
   const steps = [], events = [], logs = [];
   g.pkgs.set("test", { dir: "test", files: [] });
   g.upload = async () => { events.push("upload"); };
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.status = async () => before ?? { last_crash: "old crash" };
-  g.need = () => ({ usb: {}, sh: async () => ({ code: 0, out: "" }) });
+  // The ADB (su:s0) shell. It reads back the service-lane result sentinels: the commit's exit code
+  // and its combined output (tgd's JSON), the way the real two-domain install recovers them.
+  g.need = () => ({ usb: {}, sh: async (cmd = "") => {
+    if (/^cat /.test(cmd.trim()) && /raven_svc\.rc/.test(cmd)) return { code: 0, out: String(commit.rc) + "\n" };
+    if (/^cat /.test(cmd.trim()) && /raven_svc\.out/.test(cmd)) return { code: 0, out: commit.out };
+    return { code: 0, out: "" };
+  } });
   g.service = async cmd => { events.push("service:" + cmd); };
   g.tryRemount = async mode => {   // the verified /vendor remount seam (vendor.ts in production)
     events.push("remount:" + mode);
@@ -56,10 +63,13 @@ async function installN3(after, { before, target = "vendor", roOk = true } = {})
     return { ok, mode, out: ok ? "" : "mount: '/vendor' not user mountable", observed: ok ? mode : "rw" };
   };
   g.waitHealthy = async () => after;
-  const result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {} } }, {
-    target, bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
-  });
-  return { result, steps, events, logs };
+  let result, thrown;
+  try {
+    result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {} } }, {
+      target, bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
+    });
+  } catch (e) { thrown = e; }
+  return { result, thrown, steps, events, logs };
 }
 
 test("N3 install opens /vendor read-write, writes from dji_services, then closes it read-only", async () => {
@@ -79,6 +89,23 @@ test("N3 install always restores /vendor read-only, even when health fails", asy
   const { result, events } = await installN3({ last_crash: "signal 11" });
   assert.equal(result.ok, false);
   assert.equal(events.at(-1), "remount:ro");
+});
+
+test("N3 commit failure surfaces tgd's own error and closes /vendor, instead of a blind health timeout", async () => {
+  // The /vendor write is denied: the staged tgd exits non-zero with a reason. The lane only
+  // reported "processed", but we read the exit code and output back over ADB and fail loudly.
+  const { thrown, steps, events } = await installN3({ session: { running: true, info: "healthy=1" } },
+    { commit: { rc: 1, out: '{"ok":false,"error":"cannot remount /vendor read-write"}' } });
+  assert.match(thrown.message, /tgd commit: cannot remount \/vendor read-write/);
+  assert.ok(!steps.includes("health"), "it never reaches the health wait on a failed commit");
+  assert.equal(events.at(-1), "remount:ro", "/vendor is still closed read-only after a failed commit");
+});
+
+test("N3 commit that processed but wrote no exit code is treated as not having run", async () => {
+  const { thrown } = await installN3({ session: { running: true, info: "healthy=1" } },
+    { commit: { rc: "", out: "" } });   // sentinel never written: lane processed, command did not run
+  assert.match(thrown.message, /no exit code/);
+  assert.match(thrown.message, /tgd commit/);
 });
 
 test("N3 rollback runs over the service lane when a previous version was present", async () => {

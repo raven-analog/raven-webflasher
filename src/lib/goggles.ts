@@ -81,6 +81,13 @@ const START_GRACE_MS = 5000;
 // The N3 session is launched over the one-shot service lane, not a persistent shell, so it can take
 // longer to appear in `tgd status`; don't give up before this.
 const N3_START_GRACE_MS = 20_000;
+// N3 service-lane result capture. The log-export lane only confirms it processed the injected
+// string (0xe8/0x00), never the command's own exit; so a command writes its combined output and
+// `$?` to these sentinels in /data/local/tmp (dji_services can write there, as OpenN3Display does)
+// and the ADB shell (su:s0) reads them back. This is how we learn a /vendor write actually landed —
+// the way OpenDJI's rce_cmd recovers an exit code — instead of marching on blind.
+const SVC_OUT = "/data/local/tmp/raven_svc.out";
+const SVC_RC = "/data/local/tmp/raven_svc.rc";
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -188,6 +195,42 @@ export class RealGoggles implements Goggles {
     if (!usb) throw new Error("The N3 service lane is not available: reconnect the goggles over USB and try again.");
     const r = await this.n3Service(usb, cmd);
     if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
+  }
+
+  /** Run a command over the service lane and recover its real combined output and exit code. The
+   *  command's stdout/stderr and `$?` go to the /data/local/tmp sentinels, read back over ADB; the
+   *  lane's "processed" reply alone never told us whether the command itself worked. Throws only
+   *  when the lane refuses or when no exit code can be read back (the command never ran). */
+  private async serviceRun(cmd: string): Promise<{ rc: number; out: string }> {
+    const dev = this.need();
+    await dev.sh(`rm -f ${SVC_OUT} ${SVC_RC}`);
+    await this.service(`{ ${cmd} ; } >${SVC_OUT} 2>&1; echo $? >${SVC_RC}`);
+    let rc: number | null = null;
+    for (let i = 0; i < 6 && rc === null; i++) {
+      const v = (await dev.sh(`cat ${SVC_RC} 2>/dev/null`)).out.trim();
+      if (/^-?\d+$/.test(v)) rc = parseInt(v, 10);
+      else await wait(300);
+    }
+    const out = (await dev.sh(`cat ${SVC_OUT} 2>/dev/null`)).out;
+    if (rc === null) throw new Error(
+      `the N3 service command gave no exit code — the lane processed the request but ${SVC_RC} was ` +
+      `not written (dji_services may be denied, or the command did not run). Output: ${out.trim().slice(-300) || "(none)"}`);
+    return { rc, out };
+  }
+
+  /** A staged/installed tgd command over the service lane, verified like `this.tgd()` on the G3:
+   *  parses tgd's JSON and throws tgd's own error when it failed, instead of proceeding from a
+   *  blind lane into a health timeout. */
+  private async serviceTgd(label: string, cmd: string): Promise<Record<string, unknown>> {
+    let rc: number, out: string;
+    try { ({ rc, out } = await this.serviceRun(cmd)); }
+    catch (e) { throw new Error(`tgd ${label}: ${e instanceof Error ? e.message : e}`); }
+    const j = parseJson(out);
+    if (rc !== 0 || !j || j.ok !== true) {
+      const why = j && typeof j.error === "string" ? j.error : (out.trim().slice(-300) || `exit ${rc}`);
+      throw new Error(`tgd ${label}: ${why}`);
+    }
+    return j;
   }
 
   /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
@@ -363,7 +406,10 @@ export class RealGoggles implements Goggles {
     let open = false;
     try {
       await this.openVendor(); open = true;
-      await this.service(`${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`);
+      // Verified over the lane: if the /vendor write is denied (the N3's open question), tgd's own
+      // error surfaces here — not 90 s later as a bare health timeout with tgd missing from /vendor.
+      const commit = await this.serviceTgd("commit", `${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`);
+      log(`committed ${typeof commit.dir === "string" ? commit.dir : pkg.dir}`);
       await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3 two-domain)`)} >/dev/null 2>&1`);
 
       o.step("start");
