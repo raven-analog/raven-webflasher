@@ -41,7 +41,7 @@
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
     : detectionOnly ? "No installation available for this device."
-    : !st.permissive ? selinuxSummary(st.selinux)
+    : !st.ready ? (st.readyReason ?? selinuxSummary(st.selinux))
     : "");
 
   function isOn(b: Build) { return !!st?.raven && st.raven === b.mod_version; }
@@ -267,12 +267,12 @@
         {/if}
         {#if st.selinux}
           <div class="card manage">
-            <details open={!st.permissive}>
+            <details open={!st.ready}>
               <summary>Connection and SELinux diagnostics</summary>
               <pre class="log">{diagnosticLog()}</pre>
             </details>
             <button class="row" onclick={copyDiagnostics} disabled={!!busy}>Copy diagnostics<span class="chev">›</span></button>
-            {#if !st.permissive}
+            {#if !st.ready}
               <button class="row" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>Check again<span class="chev">›</span></button>
             {/if}
           </div>

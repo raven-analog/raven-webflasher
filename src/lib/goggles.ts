@@ -8,15 +8,19 @@
 import { compatible, identify, IDENTITY_QUERY, models, type Identity, type Route } from "./models.ts";
 import type { Bundle } from "./builds.ts";
 import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
-import { enableAdb as enableAdbOverUsb, prepareN3SelinuxOverService } from "./usb-enable.ts";
+import { enableAdb as enableAdbOverUsb, runN3ServiceCommand } from "./usb-enable.ts";
 import { PROBE, RAVEN, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package } from "./package.ts";
-import { prepareN3Selinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
+import { isRootContext, observeSelinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
+import { remountVendor, type MountMode } from "./vendor.ts";
 
 export type Step = "check" | "prepare" | "upload" | "commit" | "start" | "health" | "finish";
 
 export interface GogState extends Identity {
-  permissive: boolean;
+  permissive: boolean;      // G3: SELinux made permissive for the install. N3: always false — it
+                            // installs under Enforcing through the two-domain route (vendor.ts).
+  ready: boolean;           // the install may proceed (G3: permissive; N3: root ADB + service lane)
+  readyReason?: string;     // when !ready, why, for the UI; undefined when ready
   selinux?: SelinuxCheck;   // latest readback, including failed queries
   mode: InstallMode;        // standalone, or blocked by another mod platform
   other: string | null;     // the other platform found, for the status rows
@@ -61,7 +65,7 @@ function detectionOnly(id: Identity): GogState {
     : !id.firmwareOk ? `This build does not match the tested ${id.model} firmware (${models[id.model].firmware}).`
     : `${id.model} firmware confirmed. This read-only check has ended.`;
   return {
-    ...id, mode: { route: "blocked", reason }, permissive: false, other: null,
+    ...id, mode: { route: "blocked", reason }, permissive: false, ready: false, readyReason: reason, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: false,
     running: false, lastBoot: null, lastCrash: null,
   };
@@ -79,6 +83,13 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const healthy = (s: TgdStatus | null) => !!s?.session?.running && /healthy=1/.test(s.session.info ?? "");
 
+function notHealthy(before: TgdStatus | null, after: TgdStatus | null): string {
+  const lastCrash = after?.last_crash;
+  const crash = lastCrash && lastCrash !== before?.last_crash
+    ? ` (${before ? "" : "last recorded crash, timing unverified: "}${lastCrash})` : "";
+  return `RAVEN did not become healthy${crash}`;
+}
+
 function parseJson(out: string): Record<string, unknown> | null {
   const line = out.trim().split("\n").filter((l) => l.startsWith("{")).pop();
   if (!line) return null;
@@ -91,7 +102,7 @@ export class RealGoggles implements Goggles {
   private lastSelinux?: SelinuxCheck;
   private adbOpts: AdbOpts;
   enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
-  prepareN3Service: typeof prepareN3SelinuxOverService = prepareN3SelinuxOverService;
+  n3Service: typeof runN3ServiceCommand = runN3ServiceCommand;   // dji_services write lane (tests replace it)
   private pkgs = new Map<string, Package>();
   constructor(adbOpts: AdbOpts = {}) { this.adbOpts = adbOpts; }
 
@@ -161,12 +172,28 @@ export class RealGoggles implements Goggles {
   }
 
   private async selinuxMode(): Promise<SelinuxCheck["mode"]> {
-    const preparation = this.lastSelinux?.preparation;
-    this.lastSelinux = { ...await readSelinux((cmd) => this.need().sh(cmd)), ...(preparation ? { preparation } : {}) };
+    const { identity, context } = this.lastSelinux ?? {};
+    this.lastSelinux = { ...await readSelinux((cmd) => this.need().sh(cmd)),
+      ...(identity ? { identity } : {}), ...(context ? { context } : {}) };
     return this.lastSelinux.mode;
   }
 
-  /** Permissive until the next reboot (installing needs it); fw 01.00.1600 only. */
+  /** Run one command as uid 0 in u:r:dji_services:s0 over the service lane (the N3 write side of
+   *  the two-domain install). Throws on a missing lane or a refused command. */
+  private async service(cmd: string): Promise<void> {
+    const usb = this.need().usb;
+    if (!usb) throw new Error("The N3 service lane is not available: reconnect the goggles over USB and try again.");
+    const r = await this.n3Service(usb, cmd);
+    if (r.reply !== 0x00) throw new Error(r.error ?? "The N3 service command was refused.");
+  }
+
+  /** Remount /vendor from the ADB shell (u:r:su:s0) and verify it through /proc/mounts. */
+  private async remount(mode: MountMode): Promise<void> {
+    const r = await remountVendor((cmd) => this.need().sh(cmd), mode);
+    if (!r.ok) throw new Error(`Could not remount /vendor ${mode} (now ${r.observed}${r.out ? `: ${r.out}` : ""}).`);
+  }
+
+  /** Permissive until the next reboot (installing needs it); fw 01.00.1600 only. G3 route. */
   private async makePermissive(): Promise<boolean> {
     if ((await this.selinuxMode()) === "Permissive") return true;
     const dev = this.need();
@@ -186,29 +213,31 @@ export class RealGoggles implements Goggles {
     const id = identify(response.code === 0 ? response.out : "");
     if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
-    // An existing N3 ADB connection skips USB enable and its SELinux preparation.
-    // Try the normal shell command on supported N3 firmware, then verify the mode.
-    // The G3 keeps its own firmware-specific preparation.
-    let permissive: boolean;
+    // The G3 is made permissive for the install. The N3 cannot be (setenforce is denied and it has
+    // no devmem write of the enforce word): it installs under Enforcing via the two-domain route,
+    // so readiness there is a root ADB shell (u:r:su:s0) plus the dji_services write lane, not a
+    // permissive state. SELinux is read for diagnostics only on the N3.
+    let permissive = false, ready: boolean, readyReason: string | undefined;
     if (id.model === "N3") {
-      this.lastSelinux = await prepareN3Selinux((cmd) => dev.sh(cmd));
-      const context = this.lastSelinux.preparation?.context.out ?? "";
-      if (this.lastSelinux.mode !== "Permissive" && /su:s0/.test(context) && dev.usb) {
-        const before = { mode: this.lastSelinux.mode, code: this.lastSelinux.code, out: this.lastSelinux.out };
-        const preparation = this.lastSelinux.preparation;
-        const servicePreparation = { ...await this.prepareN3Service(dev.usb), before };
-        this.lastSelinux = { ...await readSelinux((cmd) => dev.sh(cmd)), preparation, servicePreparation };
-      }
-      permissive = this.lastSelinux.mode === "Permissive";
+      this.lastSelinux = await observeSelinux((cmd) => dev.sh(cmd));
+      const root = isRootContext(this.lastSelinux), lane = !!dev.usb;
+      ready = root && lane;
+      readyReason = !root
+        ? "RAVEN needs a root ADB shell on the N3 (u:r:su:s0). The connected shell is not root: open the N3's root ADB and connect again."
+        : !lane
+        ? "RAVEN needs the N3 service lane to write /vendor from dji_services under SELinux Enforcing. Reconnect the goggles over USB and try again."
+        : undefined;
     } else {
       permissive = await this.makePermissive();
+      ready = permissive;
+      readyReason = permissive ? undefined : selinuxSummary(this.lastSelinux);
     }
     const probe = parseProbe((await dev.sh(PROBE)).out);
     const mode = classify(probe);
     const s = probe.raven.status;
     const installed = !!s?.installed;
     return {
-      ...id, permissive, selinux: this.lastSelinux, mode,
+      ...id, permissive, ready, readyReason, selinux: this.lastSelinux, mode,
       other: probe.tinkerglass.present ? `tinkerglass ${probe.tinkerglass.status?.version ?? ""}`.trim()
         : probe.tinkerglass.partial ? "tinkerglass (incomplete uninstall)"
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
@@ -220,10 +249,21 @@ export class RealGoggles implements Goggles {
     };
   }
 
-  private requirePermissive() {
-    return this.selinuxMode().then((m) => {
-      if (m !== "Permissive") throw new Error(`${selinuxSummary(this.lastSelinux)}\n${selinuxDetails(this.lastSelinux!)}`);
-    });
+  /** Ensure the install may proceed — the G3 permissive, or the N3's two-domain prerequisites — and
+   *  return the assessed state. Reads the goggles afresh. */
+  private async requireReady(): Promise<GogState> {
+    const st = await this.state();
+    if (!st.ready) {
+      const detail = st.selinux ? `\n${selinuxDetails(st.selinux)}` : "";
+      throw new Error(`${st.readyReason ?? selinuxSummary(st.selinux)}${detail}`);
+    }
+    return st;
+  }
+
+  private async package(bundle: Bundle): Promise<Package> {
+    let pkg = this.pkgs.get(bundle.build.id);
+    if (!pkg) { pkg = await readPackage(bundle.zip); this.pkgs.set(bundle.build.id, pkg); }
+    return pkg;
   }
 
   private async upload(pkg: Package, o: RunOpts) {
@@ -272,20 +312,87 @@ export class RealGoggles implements Goggles {
   }
 
   async run(bundle: Bundle, o: RunOpts): Promise<RunResult> {
-    const { log } = o;
     o.step("check");
-    await this.requirePermissive();
-    const st = await this.state();
+    const st = await this.requireReady();
     if (st.mode.route === "blocked") throw new Error(st.mode.reason);
     if (!compatible(st, bundle.build)) throw new Error("This build does not match the connected goggles and firmware.");
+    return st.model === "N3" ? this.installN3(bundle, o) : this.installG3(bundle, o);
+  }
+
+  // The N3 installs under SELinux Enforcing with the two-domain route (vendor.ts): su:s0 opens
+  // /vendor read-write, dji_services performs the writes it is denied (tgd commit/finalize/rollback
+  // and the session start, over the service lane), su:s0 verifies and closes /vendor read-only.
+  // /vendor is never left writable, even when a step fails.
+  private async installN3(bundle: Bundle, o: RunOpts): Promise<RunResult> {
+    const { log } = o;
     const ram = o.target === "ram";
 
     o.step("prepare");
-    let pkg = this.pkgs.get(bundle.build.id);
-    if (!pkg) {
-      pkg = await readPackage(bundle.zip);
-      this.pkgs.set(bundle.build.id, pkg);
+    const pkg = await this.package(bundle);
+    log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
+    const before = await this.status().catch(() => null);
+    if (before?.session?.running) {
+      log("stopping the running RAVEN session…");
+      await this.service(`${RAVEN.tgd} stop`).catch((e) => log(`stop: ${e instanceof Error ? e.message : e}`));
     }
+
+    o.step("upload");
+    log(`uploading ${pkg.files.length} files…`);
+    await this.upload(pkg, o);
+
+    o.step("commit");
+    log("installing under SELinux Enforcing (two-domain: /vendor opened read-write, written from dji_services, closed read-only)…");
+    const previous = before?.dir ?? (typeof before?.version === "string" ? before.version : null);
+    let open = false;
+    try {
+      await this.remount("rw"); open = true;
+      await this.service(`${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`);
+      await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3 two-domain)`)} >/dev/null 2>&1`);
+
+      o.step("start");
+      log("starting RAVEN…");
+      await this.service(`${RAVEN.tgd} start --detach`);
+
+      o.step("health");
+      const after = await this.waitHealthy(log);
+
+      if (healthy(after)) {
+        o.step("finish");
+        if (previous && !ram) { await this.service(`${RAVEN.tgd} finalize`); log(`removed the previous version ${previous}`); }
+        await this.remount("ro"); open = false;
+        log(`${pkg.dir} is running and healthy`);
+        return { ok: true, rolledBack: false, dir: pkg.dir };
+      }
+
+      const error = notHealthy(before, after);
+      log(error);
+      let rolledBack = false;
+      if (previous && !ram) {
+        log(`rolling back to ${previous}…`);
+        try {
+          await this.service(`${RAVEN.tgd} stop`).catch(() => {});
+          await this.service(`${RAVEN.tgd} rollback`);
+          rolledBack = true;
+          await this.service(`${RAVEN.tgd} start --detach`).catch(() => {});
+        } catch (e) { log(`rollback failed: ${e instanceof Error ? e.message : e}`); }
+      } else {
+        await this.service(`${RAVEN.tgd} stop`).catch(() => {});
+      }
+      await this.remount("ro"); open = false;
+      return { ok: false, rolledBack, error };
+    } finally {
+      // never leave /vendor writable, whatever failed above
+      if (open) await this.remount("ro").catch((e) => log(`warning: could not restore /vendor read-only: ${e instanceof Error ? e.message : e}`));
+    }
+  }
+
+  // The G3 route: SELinux is permissive, so the whole install runs over the ADB shell.
+  private async installG3(bundle: Bundle, o: RunOpts): Promise<RunResult> {
+    const { log } = o;
+    const ram = o.target === "ram";
+
+    o.step("prepare");
+    const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
     const before = await this.status().catch(() => null);
     if (before?.session?.running) {
@@ -322,10 +429,7 @@ export class RealGoggles implements Goggles {
       log(`${pkg.dir} is running and healthy`);
       return { ok: true, rolledBack: false, dir: pkg.dir };
     }
-    const lastCrash = after?.last_crash;
-    const crash = lastCrash && lastCrash !== before?.last_crash
-      ? ` (${before ? "" : "last recorded crash, timing unverified: "}${lastCrash})` : "";
-    const error = `RAVEN did not become healthy${crash}`;
+    const error = notHealthy(before, after);
     log(error);
     let rolledBack = false;
     if (previous && !ram) {
@@ -343,21 +447,46 @@ export class RealGoggles implements Goggles {
   }
 
   async uninstall(purge: boolean, log: (s: string) => void) {
-    await this.requirePermissive();
+    const st = await this.requireReady();
     if (!(await this.status())) { log("RAVEN is not installed"); return; }
     log(purge ? "removing RAVEN and its saved channels…" : "removing RAVEN (saved channels are kept)…");
-    const r = await this.tgd(`uninstall${purge ? " --purge" : ""}`);
-    log(`removed${r.ram ? " (including the RAM try)" : ""}; the stock UI is running`);
-    log("restart the goggles once to finish (radio fully stock, SELinux back to normal)");
+    if (st.model === "N3") {
+      // Removing /vendor/raven is a /vendor write: the two-domain route again (vendor.ts).
+      let open = false;
+      try {
+        await this.service(`${RAVEN.tgd} stop`).catch(() => {});
+        await this.remount("rw"); open = true;
+        await this.service(`${RAVEN.tgd} uninstall${purge ? " --purge" : ""}`);
+      } finally {
+        if (open) await this.remount("ro").catch((e) => log(`warning: could not restore /vendor read-only: ${e instanceof Error ? e.message : e}`));
+      }
+      log("removed; the stock UI is running");
+      log("restart the goggles once to finish (radio fully stock)");
+    } else {
+      const r = await this.tgd(`uninstall${purge ? " --purge" : ""}`);
+      log(`removed${r.ram ? " (including the RAM try)" : ""}; the stock UI is running`);
+      log("restart the goggles once to finish (radio fully stock, SELinux back to normal)");
+    }
   }
 
   async setBootStart(on: boolean) {
-    await this.requirePermissive();
+    const st = await this.requireReady();
+    if (st.model === "N3") throw new Error("Start at power-on is not available on the Goggles N3.");
     await this.tgd(on ? "arm" : "disarm");
   }
 
   async leaveRam() {
-    await this.tgd("leave-ram");
+    const dev = this.need();
+    const id = identify((await dev.sh(IDENTITY_QUERY)).out);
+    if (id.model === "N3") {
+      // The RAM trial's session runs in dji_services and the current symlink lives under /vendor:
+      // end it over the service lane with /vendor briefly open (two-domain).
+      let open = false;
+      try { await this.remount("rw"); open = true; await this.service(`${RAVEN.tgd} leave-ram`); }
+      finally { if (open) await this.remount("ro").catch(() => {}); }
+    } else {
+      await this.tgd("leave-ram");
+    }
   }
 
   async close() { await this.dev?.close(); this.dev = undefined; }
@@ -366,13 +495,13 @@ export class RealGoggles implements Goggles {
 class MockGoggles implements Goggles {
   readonly mock = true;
   constructor(kind: MockKind = "clean") {
-    if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: false });
+    if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: false, permissive: false });
     if (kind === "installed") Object.assign(this.s, { raven: "0.2.9", dir: "v0.2.9-1a2b3c4d", bootStart: true, running: true, lastBoot: "ok" });
     if (kind === "tinkerglass") Object.assign(this.s, { other: "tinkerglass 0.3.0", mode: { route: "blocked", reason:
       "tinkerglass 0.3.0 is on these goggles (demo). tinkerglass isn't supported yet: support for adding RAVEN to tinkerglass is coming later. For now: remove tinkerglass with its own app (Uninstall), restart the goggles, then connect again." } });
   }
   private s: GogState = {
-    model: "G3", firmware: models.G3.firmware, firmwareOk: true, permissive: true, mode: { route: "standalone" }, other: null,
+    model: "G3", firmware: models.G3.firmware, firmwareOk: true, permissive: true, ready: true, mode: { route: "standalone" }, other: null,
     raven: null, dir: null, ram: false, bootStart: false, bootStartPossible: true, running: false, lastBoot: null, lastCrash: null,
   };
   async inspect(_route: Route) {

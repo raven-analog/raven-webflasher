@@ -58,9 +58,8 @@ test("unsupported firmware and failed queries stop after the identity read", asy
 
 test("a build for another model is refused before anything is uploaded", async () => {
   const g = new RealGoggles();
-  g.requirePermissive = async () => {};
-  // a healthy N3; the stale selection is a G3 build (pkg)
-  g.state = async () => ({ model: "N3", firmware: "01.00.0900", firmwareOk: true, mode: { route: "standalone" } });
+  // a ready N3; the stale selection is a G3 build (pkg)
+  g.state = async () => ({ model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true, mode: { route: "standalone" } });
   for (const target of ["ram", "vendor"]) {
     const steps = [];
     await assert.rejects(g.run({ build: pkg }, { target, step: s => steps.push(s) }), /does not match/);
@@ -187,16 +186,25 @@ test("connect: an allowed goggles needs no picker; otherwise the G3 route, or th
   assert.ok(calls.includes("sending the ADB enable…"));
 });
 
-// ---- state(): making SELinux permissive is per model (N3 via the enable's setenforce, G3 via devmem) ----
+// ---- state(): install readiness is per model. G3 is made permissive via devmem; the N3 installs
+// under SELinux Enforcing (two-domain) and is ready when the ADB shell is root and the service lane
+// is present. SELinux is never toggled on the N3. ----
 
-// A scripted ADB shell: identity, getenforce, devmem and the install-mode PROBE, by command.
-const scripted = (model, enforce, calls, devmemSig = null) => {
+// A scripted ADB shell: identity, getenforce, id/id -Z, devmem and the install-mode PROBE.
+const scripted = (model, enforce, calls, opts = {}) => {
+  const context = opts.context ?? (model === "N3" ? "u:r:su:s0\n" : "u:r:shell:s0\n");
+  const idOut = opts.idOut ?? "uid=0(root) gid=0(root)\n";
+  const devmemSig = opts.devmemSig ?? null;
+  const usb = "usb" in opts ? opts.usb : {};   // the service lane handle; undefined means no lane
   const id = model === "N3" ? "e3t_zv300\ne3t_zv300\n29024\n\n" : "e3t_zv902\ne3t_zv902\n38460\n10.00.67.17\n";
   const probe = "@@RAVEN_OFF\n@@TG_OFF\n@@USB\nnormal\n\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n\n@@END";
   return {
+    usb,
     sh: async (cmd) => {
       calls.push(cmd);
       if (cmd.includes("ro.product.name")) return { code: 0, out: id };
+      if (cmd.includes("id -Z")) return { code: 0, out: context };
+      if (cmd === "id 2>&1") return { code: 0, out: idOut };
       if (cmd.includes("getenforce")) return { code: 0, out: enforce };
       if (cmd.includes("devmem")) return { code: 0, out: devmemSig ?? "0x00000000" };
       if (cmd.includes("@@END")) return { code: 0, out: probe };
@@ -205,30 +213,39 @@ const scripted = (model, enforce, calls, devmemSig = null) => {
     close: async () => calls.push("closed"),
   };
 };
-const stateOf = async (t, model, enforce, devmemSig = null) => {
+const stateOf = async (t, model, enforce, opts = {}) => {
   const calls = [];
-  t.mock.method(GogglesAdb, "allowed", async () => scripted(model, enforce, calls, devmemSig));
+  t.mock.method(GogglesAdb, "allowed", async () => scripted(model, enforce, calls, opts));
   const g = new RealGoggles({});
   await run(t, g.connect());
   return { st: await run(t, g.state()), calls };
 };
 
-test("N3: SELinux read back from the enable's setenforce, the G3 devmem trick is never run", async t => {
-  // permissive after the enable ran `setenforce 0` in the dji_services RCE: the build picker opens
-  const ok = await stateOf(t, "N3", "Permissive");
+test("N3: ready under Enforcing with a root shell and the service lane; no devmem, no setenforce", async t => {
+  // A root ADB shell (u:r:su:s0) and the dji_services lane are the N3 prerequisites; SELinux stays
+  // Enforcing and the two-domain install proceeds, so the build picker opens.
+  const ok = await stateOf(t, "N3", "Enforcing");
   assert.equal(ok.st.model, "N3");
-  assert.equal(ok.st.permissive, true);
+  assert.equal(ok.st.permissive, false, "SELinux is left Enforcing on the N3");
+  assert.equal(ok.st.ready, true);
   assert.equal(ok.st.mode.route, "standalone");
   assert.ok(!ok.calls.some((c) => c.includes("devmem")), "no G3 devmem poke on an N3");
+  assert.ok(!ok.calls.some((c) => c.includes("setenforce")), "SELinux is never toggled on the N3");
 
-  // still enforcing (e.g. ADB was already on, our enable never ran): honest block, still no devmem
-  const no = await stateOf(t, "N3", "Enforcing");
-  assert.equal(no.st.permissive, false);
-  assert.ok(!no.calls.some((c) => c.includes("devmem")));
+  // not a root shell (ADB on, but not su:s0): not ready, with a reason, still no devmem
+  const noRoot = await stateOf(t, "N3", "Enforcing", { context: "u:r:shell:s0\n", idOut: "uid=2000(shell)\n" });
+  assert.equal(noRoot.st.ready, false);
+  assert.match(noRoot.st.readyReason, /root ADB shell/);
+  assert.ok(!noRoot.calls.some((c) => c.includes("devmem")));
+
+  // root shell but no service lane (no USB handle): not ready, names the lane
+  const noLane = await stateOf(t, "N3", "Enforcing", { usb: undefined });
+  assert.equal(noLane.st.ready, false);
+  assert.match(noLane.st.readyReason, /service lane/);
 });
 
 test("G3: the kernel enforce-word devmem path is still used", async t => {
-  const g3 = await stateOf(t, "G3", "Enforcing", "0x01000100");
+  const g3 = await stateOf(t, "G3", "Enforcing", { devmemSig: "0x01000100" });
   assert.equal(g3.st.model, "G3");
   assert.ok(g3.calls.some((c) => c.includes("devmem")), "G3 still pokes the enforce word");
 });

@@ -109,18 +109,20 @@ export function enablePlan(adbCmd = 0x64): { handshake: Uint8Array[]; enable: Ui
 // (busybox df | grep <string>; CVE-2026-133716). The DUML vector (sender 0x0a -> 0x5d, cmdset 0x19,
 // cmd 0x31, type 0x40, payload 01 02 00 <len> <string> 00, the "foo" probe marker and the reply
 // codes below) matches LAP87/OpenDJI tools/duml/exp_blackbox_rce.py (verified 2026-12-14). The
-// string starts with "foo;": what the export greps for, so it matches nothing by itself.
-// What follows switches ADB on until the next restart: the standard root-adb and USB-gadget
-// reconfigure OpenDJI's staged boot-adb.sh performs, inlined so nothing is written to the goggles.
-// (That script's exact bytes were not byte-verified here; the vector and reply codes were.)
-// `setenforce 0` runs first, while this command is still inside the export's root shell: on the N3
-// that shell is uid 0 in u:r:dji_services:s0, the one domain the stock policy lets call setenforce
-// (the wms factory event does the same system("setenforce 0") from it; a later u:r:su:s0 adb shell
-// is denied it). The G3 route has no equivalent and makes SELinux permissive by other means
-// (goggles.ts makePermissive). Reported by LAP87/OpenDJI findings for N3 fw 0900; not yet verified
-// on Recked hardware. Without it the returning adb session is enforcing and the installer blocks.
-const N3_ADB = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
-const N3_PREPARE = "foo;setenforce 0";
+// string starts with "foo;": what the export greps for, so it matches nothing by itself. What
+// follows runs as uid 0 in u:r:dji_services:s0 — the one domain the stock N3 policy lets write the
+// vendor_file type and start RAVEN's session. The enable string switches ADB on until the next
+// restart: the standard root-adb and USB-gadget reconfigure OpenDJI's staged boot-adb.sh performs,
+// inlined so nothing is written to the goggles. (That script's exact bytes were not byte-verified
+// here; the vector and reply codes were.) Reported by LAP87/OpenDJI findings for N3 fw 0900; not
+// yet verified on Recked hardware.
+//
+// SELinux is NOT toggled here. setenforce is denied to u:r:su:s0 and the N3 has no G3-style devmem
+// write of the kernel enforce word, so RAVEN installs with SELinux left Enforcing and uses this
+// same dji_services lane to perform the /vendor writes su:s0 is denied (the two-domain install;
+// see vendor.ts and goggles.ts). The G3 route makes SELinux permissive by other means
+// (goggles.ts makePermissive).
+const N3_ADB = "foo;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
 
 function blackboxFrame(seq: number, s: string): Uint8Array {
   const b = Array.from(s, (c) => c.charCodeAt(0));
@@ -136,5 +138,11 @@ export function blackboxPlan(): { probe: Uint8Array; enable: Uint8Array } {
   return { probe: blackboxFrame(0xe000, "foo"), enable: blackboxFrame(0xe001, N3_ADB) };
 }
 
-/** Prepare SELinux from dji_services without changing ADB or the USB configuration. */
-export const blackboxPrepare = () => blackboxFrame(0xe002, N3_PREPARE);
+/** Run one shell command as uid 0 in u:r:dji_services:s0 over the log-export lane, without touching
+ *  ADB or the USB configuration. The command runs after the export's "foo" grep (which matches
+ *  nothing), so only `cmd` has effect; the lane returns a status byte, not the command's output, so
+ *  the caller verifies the result over ADB (u:r:su:s0). This is the write side of the two-domain
+ *  N3 install (vendor.ts). */
+export function blackboxCommand(cmd: string, seq = 0xe002): Uint8Array {
+  return blackboxFrame(seq, "foo;" + cmd);
+}

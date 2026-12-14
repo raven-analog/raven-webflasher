@@ -3,7 +3,7 @@
 // Two routes, one per model, and the lane's own answers to the handshake say which model it is
 // before ADB is on: the G3 takes a service command, the N3 (firmware 01.00.0900 only) its
 // stock log export (duml.ts).
-import { blackboxPlan, blackboxPrepare, enableCandidates, enablePlan, parseAll, type Parsed } from "./duml.ts";
+import { blackboxCommand, blackboxPlan, enableCandidates, enablePlan, parseAll, type Parsed } from "./duml.ts";
 import { identifyLane, models, type Route } from "./models.ts";
 
 export const DJI_VID = 0x2ca3;
@@ -90,14 +90,16 @@ export interface EnableOpts {
   usb?: USB;                // another WebUSB (tests)
 }
 
-export interface N3ServicePreparation {
+export interface N3ServiceResult {
   reply: number | null;
   error?: string;
 }
 
-/** Run only the N3 SELinux preparation in dji_services on an already-connected device.
- *  ADB and its USB configuration stay untouched; the caller verifies the result over ADB. */
-export async function prepareN3SelinuxOverService(device: USBDevice): Promise<N3ServicePreparation> {
+/** Run one shell command as uid 0 in u:r:dji_services:s0 over the log-export lane of an
+ *  already-connected device. ADB and its USB configuration stay untouched; the lane returns only a
+ *  status byte (0x00 = accepted), so the caller verifies the effect over ADB. This is the write
+ *  side of the N3 two-domain install (vendor.ts): the /vendor writes su:s0 is denied run here. */
+export async function runN3ServiceCommand(device: USBDevice, command: string): Promise<N3ServiceResult> {
   await device.open();
   if (!device.configuration) await device.selectConfiguration(1);
   const lane = findLane(device);
@@ -109,11 +111,11 @@ export async function prepareN3SelinuxOverService(device: USBDevice): Promise<N3
   }
   try {
     const read = laneReader(device, lane.in);
-    await device.transferOut(lane.out, blackboxPrepare() as BufferSource);
+    await device.transferOut(lane.out, blackboxCommand(command) as BufferSource);
     const reply = (await answer(read, 1500, 0x19, 0x31).catch(() => undefined))?.[0];
-    if (reply === undefined) return { reply: null, error: "The N3 service preparation did not answer." };
+    if (reply === undefined) return { reply: null, error: "The N3 service command did not answer." };
     if (reply === 0xd7) return { reply, error: "The N3 log export is busy." };
-    if (reply !== 0x00) return { reply, error: `The N3 service preparation failed (answer ${hex(reply)}).` };
+    if (reply !== 0x00) return { reply, error: `The N3 service command was refused (answer ${hex(reply)}).` };
     return { reply };
   } catch (e) {
     return { reply: null, error: e instanceof Error ? e.message : String(e) };

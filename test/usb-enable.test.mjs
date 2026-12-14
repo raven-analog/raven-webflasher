@@ -1,14 +1,14 @@
 // The two routes that turn ADB on, against a scripted fake of the USB service lane.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { enableAdb, prepareN3SelinuxOverService } from "../src/lib/usb-enable.ts";
-import { blackboxPlan, blackboxPrepare, enablePlan } from "../src/lib/duml.ts";
+import { enableAdb, runN3ServiceCommand } from "../src/lib/usb-enable.ts";
+import { blackboxCommand, blackboxPlan, enablePlan } from "../src/lib/duml.ts";
 import { clientString, fakeGoggles, fails, n3Goggles, run } from "./lane-fake.mjs";
 
 const HANDSHAKE = enablePlan().handshake.length;
 const MODULES = [0x1f, 0x5c, 0x9c, 0x9c, ...Array(24).fill(0xbc)];   // who the handshake talks to
-const N3_ENABLE = "foo;setenforce 0;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
-const N3_PREPARE = "foo;setenforce 0";
+// The enable no longer runs setenforce (SELinux stays Enforcing; the N3 installs two-domain).
+const N3_ENABLE = "foo;setprop service.adb.root 1;setprop sys.usb.config none;sleep 1;setprop sys.usb.config rndis,mass_storage,bulk,acm,adb";
 const G3 = { name: "zv902 gl Ver.04", firmware: "01.00.1600" };
 const enable = (g, route, log = () => {}) => enableAdb(log, { device: g.d, usb: g.usb, route });
 
@@ -19,28 +19,29 @@ test("ADB already on: nothing is sent", async t => {
   assert.ok(log.includes("ADB is already on"));
 });
 
-test("existing N3 ADB uses the service lane for SELinux only", async t => {
+test("existing N3 ADB runs a command in dji_services over the service lane only", async t => {
   const g = fakeGoggles({ adb: true, onEnable: (f, reply) => reply(Uint8Array.of(0x00)) });
   await g.d.open();
   await g.d.selectConfiguration(1);
-  assert.deepEqual(await run(t, prepareN3SelinuxOverService(g.d)), { reply: 0x00 });
+  assert.deepEqual(await run(t, runN3ServiceCommand(g.d, "mount -o remount,rw /vendor")), { reply: 0x00 });
   assert.equal(g.wire.length, 1);
-  assert.deepEqual([...g.wire[0]], [...blackboxPrepare()]);
-  assert.equal(clientString(g.sent[0]), N3_PREPARE);
+  assert.deepEqual([...g.wire[0]], [...blackboxCommand("mount -o remount,rw /vendor")]);
+  assert.equal(clientString(g.sent[0]), "foo;mount -o remount,rw /vendor");
   assert.equal(g.sent[0].seq, 0xe002);
   assert.equal(g.d.configuration.interfaces.find(i => i.interfaceNumber === 4).claimed, false);
   assert.equal(g.d.closed, 0, "the active ADB USB device stays open");
   assert.ok(!clientString(g.sent[0]).includes("sys.usb.config"), "USB configuration is untouched");
+  assert.ok(!clientString(g.sent[0]).includes("setenforce"), "SELinux is not toggled");
 });
 
-test("existing N3 service preparation reports missing, busy and denied routes", async t => {
+test("N3 service command reports missing, busy and refused routes", async t => {
   const missing = fakeGoggles({ adb: true });
   missing.d.configurations[0].interfaces = missing.d.configurations[0].interfaces.filter(i => i.interfaceNumber !== 4);
-  assert.match((await prepareN3SelinuxOverService(missing.d)).error, /service interface is not present/);
+  assert.match((await runN3ServiceCommand(missing.d, "true")).error, /service interface is not present/);
 
-  for (const [reply, message] of [[0xd7, /busy/], [0xe8, /failed \(answer e8\)/]]) {
+  for (const [reply, message] of [[0xd7, /busy/], [0xe8, /refused \(answer e8\)/]]) {
     const g = fakeGoggles({ adb: true, onEnable: (f, answer) => answer(Uint8Array.of(reply)) });
-    const result = await run(t, prepareN3SelinuxOverService(g.d));
+    const result = await run(t, runN3ServiceCommand(g.d, "true"));
     assert.equal(result.reply, reply);
     assert.match(result.error, message);
     assert.equal(g.d.configuration.interfaces.find(i => i.interfaceNumber === 4).claimed, false);

@@ -1,26 +1,20 @@
 import type { Shell } from "./adb.ts";
 
 export const SELINUX_QUERY = "getenforce 2>&1 || cat /sys/fs/selinux/enforce 2>&1";
-export const N3_SETENFORCE = "setenforce 0 2>&1";
 export const SHELL_ID = "id 2>&1";
 export const SHELL_CONTEXT = "id -Z 2>&1";
+
 interface CommandResult { code: number | null; out: string; error?: string }
-export interface ServicePreparation {
-  reply: number | null;
-  error?: string;
-  before: { mode: SelinuxCheck["mode"]; code: number | null; out: string };
-}
+
 export interface SelinuxCheck {
   mode: "Permissive" | "Enforcing" | "Disabled" | "unknown";
   code: number | null;
   out: string;
   error?: string;
-  preparation?: CommandResult & {
-    before: { mode: SelinuxCheck["mode"]; code: number | null; out: string };
-    identity: CommandResult;
-    context: CommandResult;
-  };
-  servicePreparation?: ServicePreparation;
+  // Read-only diagnostics for the connected shell. The N3 installs under Enforcing through the
+  // two-domain route (vendor.ts); it does not try to toggle SELinux, so nothing here changes state.
+  identity?: CommandResult;
+  context?: CommandResult;
 }
 
 /** Read-only observation. A denied or failed query cannot establish the mode. */
@@ -39,20 +33,26 @@ export async function readSelinux(sh: (cmd: string) => Promise<Shell>): Promise<
   }
 }
 
-/** Use the normal administrative command; only readback establishes success. */
-export async function prepareN3Selinux(sh: (cmd: string) => Promise<Shell>): Promise<SelinuxCheck> {
-  const before = await readSelinux(sh);
-  const denied = before.mode === "unknown" && !before.error && before.code !== null && before.code >= 0
-    && /permission denied/i.test(before.out);
-  if (before.mode !== "Enforcing" && !denied) return before;
+/** Read SELinux and the connected shell's identity and context, for diagnostics only. On the N3 the
+ *  root ADB shell is u:r:su:s0 and usually cannot even read the mode (getenforce is denied); that is
+ *  expected and does not block the two-domain install, which never relies on a Permissive state. */
+export async function observeSelinux(sh: (cmd: string) => Promise<Shell>): Promise<SelinuxCheck> {
   const capture = async (cmd: string): Promise<CommandResult> => {
     try { return await sh(cmd); }
     catch (e) { return { code: null, out: "", error: e instanceof Error ? e.message : String(e) }; }
   };
+  const selinux = await readSelinux(sh);
   const identity = await capture(SHELL_ID);
   const context = await capture(SHELL_CONTEXT);
-  const preparation = { ...await capture(N3_SETENFORCE), before, identity, context };
-  return { ...await readSelinux(sh), preparation };
+  return { ...selinux, identity, context };
+}
+
+/** True when the shell's context is a root domain that can open /vendor and reach dji_services:
+ *  the N3's existing root ADB connection is u:r:su:s0. */
+export function isRootContext(check: SelinuxCheck): boolean {
+  const ctx = check.context?.out ?? "";
+  const uid = check.identity?.out ?? "";
+  return /:su:s0\b/.test(ctx) || /uid=0\(root\)/.test(uid) || /\bcontext=u:r:su:s0\b/.test(uid);
 }
 
 export function selinuxSummary(check?: SelinuxCheck): string {
@@ -68,23 +68,8 @@ export function selinuxDetails(check: SelinuxCheck): string {
     `Exit code: ${check.code ?? "unavailable"}`,
     `Output: ${check.out || "(empty)"}`,
     ...(check.error ? [`Query error: ${check.error}`] : []),
-    ...(check.preparation ? [
-      `N3 SELinux before preparation: ${check.preparation.before.mode}`,
-      `Initial query exit code: ${check.preparation.before.code ?? "unavailable"}`,
-      `Initial query output: ${check.preparation.before.out || "(empty)"}`,
-      ...commandDetails("Shell identity", SHELL_ID, check.preparation.identity),
-      ...commandDetails("Shell context", SHELL_CONTEXT, check.preparation.context),
-      `Preparation command: ${N3_SETENFORCE}`,
-      `Preparation exit code: ${check.preparation.code ?? "unavailable"}`,
-      `Preparation output: ${check.preparation.out || "(empty)"}`,
-      ...(check.preparation.error ? [`Preparation error: ${check.preparation.error}`] : []),
-    ] : []),
-    ...(check.servicePreparation ? [
-      `N3 service preparation before: ${check.servicePreparation.before.mode}`,
-      "N3 service preparation command: setenforce 0 (dji_services)",
-      `N3 service reply: ${check.servicePreparation.reply === null ? "unavailable" : `0x${check.servicePreparation.reply.toString(16).padStart(2, "0")}`}`,
-      ...(check.servicePreparation.error ? [`N3 service error: ${check.servicePreparation.error}`] : []),
-    ] : []),
+    ...(check.identity ? commandDetails("Shell identity", SHELL_ID, check.identity) : []),
+    ...(check.context ? commandDetails("Shell context", SHELL_CONTEXT, check.context) : []),
   ].join("\n");
 }
 
