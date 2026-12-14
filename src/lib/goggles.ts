@@ -81,27 +81,6 @@ const START_GRACE_MS = 5000;
 // The N3 session is launched over the one-shot service lane, not a persistent shell, so it can take
 // longer to appear in `tgd status`; don't give up before this.
 const N3_START_GRACE_MS = 20_000;
-// N3 service-lane result capture. The log-export lane only confirms it processed the injected
-// string (0xe8/0x00), never the command's own exit; so a command writes its combined output and
-// `$?` to a sentinel that the ADB shell (su:s0) reads back — the way OpenDJI's rce_cmd recovers an
-// exit code, instead of marching on blind.
-//
-// The sentinel dir must be writable by the lane's domain, u:r:dji_services:s0. That rules out
-// /data/local/tmp (shell_data_file: dji_services is denied). We probe these in order and keep the
-// first the lane can actually write (confirmed by reading it back over ADB): /data/dji is DJI's own
-// core_data_file_type (dji_domain has full rights, per the runtime's contract note), then the
-// upload stage, then the boot-trigger cache. If none is writable, the lane cannot deliver files on
-// this device and we say so rather than guess.
-const SVC_DIRS = ["/data/dji", "/data/raven/stage", "/cache/upgrade_test"];
-// Short names on purpose: the dji_blackbox injection truncates its client string around ~143 bytes
-// (the stock parser's buffer size), and anything past that is silently not executed. We invoke the
-// command from inside `base` (cd), so these stay relative and the whole lane string fits.
-const SVC_OUT_NAME = ".rvo";
-const SVC_ERR_NAME = ".rve";
-const SVC_RC_NAME = ".rvr";
-const SVC_BEGIN_NAME = ".rvb";
-const SVC_PROBE_NAME = ".rvw";
-
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const healthy = (s: TgdStatus | null) => !!s?.session?.running && /healthy=1/.test(s.session.info ?? "");
@@ -123,7 +102,6 @@ export class RealGoggles implements Goggles {
   readonly mock = false;
   private dev?: GogglesAdb;
   private lastSelinux?: SelinuxCheck;
-  private svcBase?: string;   // the sentinel dir the service lane can write (serviceBase), per connection
   private adbOpts: AdbOpts;
   enable: typeof enableAdbOverUsb = enableAdbOverUsb;   // the service lane enable (tests replace it)
   n3Service: typeof runN3ServiceCommand = runN3ServiceCommand;   // dji_services write lane (tests replace it)
@@ -173,7 +151,6 @@ export class RealGoggles implements Goggles {
   async connect(log: (s: string) => void = () => {}, route: Route = "G3") {
     await this.dev?.close();
     this.lastSelinux = undefined;
-    this.svcBase = undefined;
     this.dev = await this.link(false, route, log);
   }
 
@@ -210,74 +187,6 @@ export class RealGoggles implements Goggles {
     if (!usb) throw new Error("The N3 service lane is not available: reconnect the goggles over USB and try again.");
     const r = await this.n3Service(usb, cmd);
     if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
-  }
-
-  /** The first sentinel dir the service lane can actually write, confirmed by reading it back over
-   *  ADB (su:s0). Cached per connection. Throws when the lane can write none of them — then it
-   *  cannot deliver files on this device at all, which is itself the finding. */
-  private async serviceBase(log: (s: string) => void): Promise<string> {
-    if (this.svcBase) return this.svcBase;
-    const dev = this.need();
-    // one lane round trip stamps a marker (its shell PID) into every candidate, failures ignored
-    await this.service(SVC_DIRS.map((d) => `echo $$ >${d}/${SVC_PROBE_NAME} 2>/dev/null`).join("; "));
-    for (const d of SVC_DIRS) {
-      const probe = `${d}/${SVC_PROBE_NAME}`;
-      const got = (await dev.sh(`cat ${probe} 2>/dev/null`)).out.trim();
-      await dev.sh(`rm -f ${probe} 2>/dev/null`);
-      if (/^\d+$/.test(got)) { this.svcBase = d; log(`service lane writes ${d}`); return d; }
-    }
-    throw new Error(
-      "the N3 service lane could not write any readable location (" + SVC_DIRS.join(", ") + "): " +
-      "dji_services cannot deliver files on this device, so the install cannot use the service lane here.");
-  }
-
-  /** Run a command over the service lane and recover its real combined output and exit code. The
-   *  command's stdout/stderr and `$?` go to a sentinel the lane can write (serviceBase), read back
-   *  over ADB; the lane's "processed" reply alone never told us whether the command itself worked.
-   *  Throws when the lane refuses, cannot deliver files, or no exit code can be read back. */
-  private async serviceRun(cmd: string, log: (s: string) => void): Promise<{ rc: number; out: string }> {
-    const dev = this.need();
-    const base = await this.serviceBase(log);
-    const beginPath = `${base}/${SVC_BEGIN_NAME}`, outPath = `${base}/${SVC_OUT_NAME}`;
-    const errPath = `${base}/${SVC_ERR_NAME}`, rcPath = `${base}/${SVC_RC_NAME}`;
-    await dev.sh(`rm -f ${beginPath} ${outPath} ${errPath} ${rcPath}`);
-    // Keep the lane string short: `cd` into base so the sentinels are bare relative names, since the
-    // injection truncates past ~143 bytes and then runs nothing (that is what ate the longer commit
-    // string — its leading `echo` never ran either). Only constructs the lane is known to run: a
-    // `begin` marker, the command with separate stdout/stderr redirects, then `$?`.
-    await this.service(`cd ${base}; echo 1 >${SVC_BEGIN_NAME}; ${cmd} >${SVC_OUT_NAME} 2>${SVC_ERR_NAME}; echo $? >${SVC_RC_NAME}`);
-    let rc: number | null = null;
-    for (let i = 0; i < 6 && rc === null; i++) {
-      const v = (await dev.sh(`cat ${rcPath} 2>/dev/null`)).out.trim();
-      if (/^-?\d+$/.test(v)) rc = parseInt(v, 10);
-      else await wait(300);
-    }
-    const out = (await dev.sh(`cat ${outPath} 2>/dev/null`)).out;
-    const err = (await dev.sh(`cat ${errPath} 2>/dev/null`)).out;
-    if (rc === null) {
-      const began = (await dev.sh(`cat ${beginPath} 2>/dev/null`)).out.trim() === "1";
-      const detail = began
-        ? "the command started but never finished — it hung or killed the lane shell before its exit code"
-        : "the lane did not run the command at all (the injected string was not executed as written)";
-      const tail = (err.trim() || out.trim()).slice(-300);
-      throw new Error(`the N3 service command gave no exit code — ${detail}. Output: ${tail || "(none)"}`);
-    }
-    return { rc, out: out.trim() ? out : err };   // tgd prints its JSON to stdout; fall back to stderr
-  }
-
-  /** A staged/installed tgd command over the service lane, verified like `this.tgd()` on the G3:
-   *  parses tgd's JSON and throws tgd's own error when it failed, instead of proceeding from a
-   *  blind lane into a health timeout. */
-  private async serviceTgd(label: string, cmd: string, log: (s: string) => void): Promise<Record<string, unknown>> {
-    let rc: number, out: string;
-    try { ({ rc, out } = await this.serviceRun(cmd, log)); }
-    catch (e) { throw new Error(`tgd ${label}: ${e instanceof Error ? e.message : e}`); }
-    const j = parseJson(out);
-    if (rc !== 0 || !j || j.ok !== true) {
-      const why = j && typeof j.error === "string" ? j.error : (out.trim().slice(-300) || `exit ${rc}`);
-      throw new Error(`tgd ${label}: ${why}`);
-    }
-    return j;
   }
 
   /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
@@ -448,16 +357,21 @@ export class RealGoggles implements Goggles {
     await this.upload(pkg, o);
 
     o.step("commit");
-    log("installing under SELinux Enforcing (two-domain: /vendor opened read-write, written from dji_services, closed read-only)…");
+    log("installing under SELinux Enforcing (/vendor opened read-write, committed over the root ADB shell, closed read-only)…");
     const previous = before?.dir ?? (typeof before?.version === "string" ? before.version : null);
     let open = false;
     try {
       await this.openVendor(); open = true;
-      // Verified over the lane: if the /vendor write is denied (the N3's open question), tgd's own
-      // error surfaces here — not 90 s later as a bare health timeout with tgd missing from /vendor.
-      const commit = await this.serviceTgd("commit", `${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`, log);
+      // Run the staged tgd (it lives in /data, where su:s0 may exec) over the ADB shell, not the
+      // blind log-export lane. The lane was only ever used here because the policy was *assumed* to
+      // deny su:s0 the /vendor write — never tested, and the lane cannot run a command of this
+      // length at all. su:s0 is a full root shell with a real exit code: if it can write and label
+      // /vendor after the rw remount, the commit lands; if not, tgd's own error surfaces on a
+      // reliable channel. `su is denied execute_no_trans on vendor_file` (OpenN3Display) blocks
+      // *executing* from /vendor, not *writing* it — which is what commit does.
+      const commit = await this.tgd(`commit ${RAVEN.stage}${ram ? " --ram" : ""}`, RAVEN.stageTgd);
       log(`committed ${typeof commit.dir === "string" ? commit.dir : pkg.dir}`);
-      await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3 two-domain)`)} >/dev/null 2>&1`);
+      await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3, commit over su:s0)`)} >/dev/null 2>&1`);
 
       o.step("start");
       log("starting RAVEN…");
