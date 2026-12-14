@@ -93,11 +93,14 @@ const N3_START_GRACE_MS = 20_000;
 // upload stage, then the boot-trigger cache. If none is writable, the lane cannot deliver files on
 // this device and we say so rather than guess.
 const SVC_DIRS = ["/data/dji", "/data/raven/stage", "/cache/upgrade_test"];
-const SVC_OUT_NAME = ".raven_svc.out";
-const SVC_ERR_NAME = ".raven_svc.err";
-const SVC_RC_NAME = ".raven_svc.rc";
-const SVC_BEGIN_NAME = ".raven_svc.begin";
-const SVC_PROBE_NAME = ".raven_svc.wt";
+// Short names on purpose: the dji_blackbox injection truncates its client string around ~143 bytes
+// (the stock parser's buffer size), and anything past that is silently not executed. We invoke the
+// command from inside `base` (cd), so these stay relative and the whole lane string fits.
+const SVC_OUT_NAME = ".rvo";
+const SVC_ERR_NAME = ".rve";
+const SVC_RC_NAME = ".rvr";
+const SVC_BEGIN_NAME = ".rvb";
+const SVC_PROBE_NAME = ".rvw";
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -238,10 +241,11 @@ export class RealGoggles implements Goggles {
     const beginPath = `${base}/${SVC_BEGIN_NAME}`, outPath = `${base}/${SVC_OUT_NAME}`;
     const errPath = `${base}/${SVC_ERR_NAME}`, rcPath = `${base}/${SVC_RC_NAME}`;
     await dev.sh(`rm -f ${beginPath} ${outPath} ${errPath} ${rcPath}`);
-    // Only constructs the lane is known to run: a `begin` marker, then the command with separate
-    // stdout/stderr redirects, then `$?` — no brace group and no `2>&1` dup (the two things our
-    // failing commit string used that the working ADB-enable and probe strings never did).
-    await this.service(`echo 1 >${beginPath}; ${cmd} >${outPath} 2>${errPath}; echo $? >${rcPath}`);
+    // Keep the lane string short: `cd` into base so the sentinels are bare relative names, since the
+    // injection truncates past ~143 bytes and then runs nothing (that is what ate the longer commit
+    // string — its leading `echo` never ran either). Only constructs the lane is known to run: a
+    // `begin` marker, the command with separate stdout/stderr redirects, then `$?`.
+    await this.service(`cd ${base}; echo 1 >${SVC_BEGIN_NAME}; ${cmd} >${SVC_OUT_NAME} 2>${SVC_ERR_NAME}; echo $? >${SVC_RC_NAME}`);
     let rc: number | null = null;
     for (let i = 0; i < 6 && rc === null; i++) {
       const v = (await dev.sh(`cat ${rcPath} 2>/dev/null`)).out.trim();

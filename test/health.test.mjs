@@ -54,10 +54,10 @@ async function installN3(after, { before, target = "vendor", roOk = true, laneWr
   // exit code and its combined output (tgd's JSON), the way the real two-domain install recovers them.
   g.need = () => ({ usb: {}, sh: async (cmd = "") => {
     const c = cmd.trim();
-    if (/^cat /.test(c) && /\.raven_svc\.wt/.test(c)) return { code: 0, out: laneWritable && /\/data\/dji\//.test(c) ? "4321\n" : "" };
-    if (/^cat /.test(c) && /\.raven_svc\.begin/.test(c)) return { code: 0, out: began ? "1\n" : "" };
-    if (/^cat /.test(c) && /\.raven_svc\.rc/.test(c)) return { code: 0, out: String(commit.rc) + "\n" };
-    if (/^cat /.test(c) && /\.raven_svc\.out/.test(c)) return { code: 0, out: commit.out };
+    if (/^cat /.test(c) && /\.rvw(\s|$)/.test(c)) return { code: 0, out: laneWritable && /\/data\/dji\//.test(c) ? "4321\n" : "" };
+    if (/^cat /.test(c) && /\.rvb(\s|$)/.test(c)) return { code: 0, out: began ? "1\n" : "" };
+    if (/^cat /.test(c) && /\.rvr(\s|$)/.test(c)) return { code: 0, out: String(commit.rc) + "\n" };
+    if (/^cat /.test(c) && /\.rvo(\s|$)/.test(c)) return { code: 0, out: commit.out };
     return { code: 0, out: "" };
   } });
   g.service = async cmd => { events.push("service:" + cmd); };
@@ -125,9 +125,20 @@ test("N3 writes the result sentinel to a dir the service lane can actually write
   // it can write (here /data/dji, DJI's core_data_file_type), read back over ADB.
   const { result, events } = await installN3({ session: { running: true, info: "healthy=1" } });
   assert.equal(result.ok, true);
-  assert.ok(events.some(e => /\.raven_svc\.(out|rc)/.test(e) && /\/data\/dji\//.test(e)),
-    "the commit's output/exit sentinel is under a lane-writable dir, not /data/local/tmp");
+  assert.ok(events.some(e => /^service:cd \/data\/dji;/.test(e) && /\.rvr/.test(e)),
+    "the commit runs from a lane-writable dir with short relative sentinels, not /data/local/tmp");
   assert.ok(!events.some(e => /\/data\/local\/tmp\//.test(e)), "nothing relies on /data/local/tmp");
+});
+
+test("N3 commit lane string stays under the injection's truncation limit", async () => {
+  // The dji_blackbox injection runs completely at 122 bytes (the ADB-enable string) but not at 181
+  // (the old commit). blackboxCommand prepends "foo;" (+4). Keep the whole thing <= 122 so the
+  // device shell never sees a truncated, unparseable string that runs nothing.
+  const { events } = await installN3({ session: { running: true, info: "healthy=1" } });
+  const commitEvent = events.find(e => /^service:cd \/data\/dji;/.test(e) && /tgd commit/.test(e));
+  assert.ok(commitEvent, "the commit ran over the lane");
+  const onDevice = "foo;" + commitEvent.replace(/^service:/, "");
+  assert.ok(onDevice.length <= 122, `lane string is ${onDevice.length} bytes, must be <= 122`);
 });
 
 test("N3 install fails clearly when the service lane can write nowhere readable", async () => {
