@@ -394,7 +394,7 @@ export class RealGoggles implements Goggles {
     o.step("prepare");
     const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
-    log("preparing N3 SELinux through the signature-checked /dev/mem route…");
+    log("preparing N3 SELinux through the signature-checked dji_services /dev/mem route…");
     if (!(await this.makeN3Permissive(log))) throw new Error(
       "N3 SELinux could not be made permissive from dji_services: neither known selinux_state address matched and read back as permissive. Nothing was written to /vendor.");
     log("SELinux is permissive until the next reboot");
