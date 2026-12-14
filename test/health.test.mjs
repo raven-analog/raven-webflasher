@@ -39,11 +39,9 @@ test("only a healthy session advances to finish and arms boot", async () => {
   assert.ok(commands.includes("arm"));
 });
 
-// N3: SELinux stays Enforcing. The commit runs the staged tgd (in /data, where su:s0 may exec)
-// over the ADB shell (g.tgd), bracketed by a su:s0 remount of /vendor (g.tryRemount). The session
-// start/stop/rollback still go over the dji_services lane (g.service), since they exec the
-// installed /vendor tgd that su:s0 may not exec.
-async function installN3(after, { before, target = "vendor", roOk = true, commitError } = {}) {
+// N3: the signature-checked devmem preparation runs before any upload or /vendor mutation. The
+// commit then runs over ADB; start/stop/rollback remain on the dji_services lane.
+async function installN3(after, { before, target = "vendor", roOk = true, commitError, permissive = true } = {}) {
   const g = new RealGoggles();
   const steps = [], events = [], logs = [];
   g.pkgs.set("test", { dir: "test", files: [] });
@@ -51,6 +49,7 @@ async function installN3(after, { before, target = "vendor", roOk = true, commit
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.status = async () => before ?? { last_crash: "old crash" };
   g.need = () => ({ usb: {}, sh: async () => ({ code: 0, out: "" }) });
+  g.makePermissive = async () => { events.push("permissive"); return permissive; };
   g.tgd = async (args) => {   // the staged tgd over su:s0 (commit); throws tgd's own error on failure
     events.push("tgd:" + args);
     if (commitError) throw new Error(`tgd commit: ${commitError}`);
@@ -79,10 +78,18 @@ test("N3 install opens /vendor read-write, commits over the ADB shell, then clos
   const rw = events.indexOf("remount:rw");
   const commit = events.findIndex(e => e.startsWith("tgd:commit"));
   const start = events.findIndex(e => e.includes("start --detach"));
+  assert.ok(events.indexOf("permissive") < events.indexOf("upload"), "SELinux is prepared before upload");
+  assert.ok(events.indexOf("permissive") < rw, "SELinux is prepared before /vendor is opened");
   assert.ok(rw >= 0 && rw < commit, "/vendor opened read-write before the commit");
   assert.ok(commit >= 0 && commit < start, "commit runs over the ADB shell, before the start");
   assert.equal(events.at(-1), "remount:ro", "/vendor is left read-only");
-  assert.ok(!events.some(e => /setenforce/.test(e)), "SELinux is never toggled");
+  assert.ok(!events.some(e => /setenforce/.test(e)), "the denied setenforce route is never used");
+});
+
+test("N3 install stops before upload and /vendor when the guarded devmem preparation fails", async () => {
+  const { thrown, events } = await installN3({ session: { running: true, info: "healthy=1" } }, { permissive: false });
+  assert.match(thrown.message, /could not be made permissive/);
+  assert.deepEqual(events, ["permissive"]);
 });
 
 test("N3 install always restores /vendor read-only, even when health fails", async () => {

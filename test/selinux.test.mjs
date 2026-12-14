@@ -87,6 +87,40 @@ test("N3 state is ready under Enforcing with a root shell and service lane; SELi
   assert.ok(!calls.some(c => /setenforce/.test(c)), "SELinux is never toggled");
 });
 
+test("guarded devmem preparation writes only a matching N3 selinux_state and verifies readback", async () => {
+  const calls = [];
+  let word = "0x01000100";
+  const g = new RealGoggles();
+  g.need = () => ({ sh: async cmd => {
+    calls.push(cmd);
+    if (cmd === SELINUX_QUERY) return { code: 1, out: "getenforce: Permission denied\n" };
+    if (cmd === "busybox devmem 0x17b6648 32 2>&1") return { code: 0, out: word + "\n" };
+    if (cmd === "busybox devmem 0x17b6649 8 0x00") { word = "0x01000000"; return { code: 0, out: "" }; }
+    return { code: 1, out: "unexpected" };
+  } });
+  assert.equal(await g.makePermissive(), true);
+  assert.deepEqual(calls, [
+    SELINUX_QUERY,
+    "busybox devmem 0x17b6648 32 2>&1",
+    "busybox devmem 0x17b6649 8 0x00",
+    "busybox devmem 0x17b6648 32 2>&1",
+  ]);
+});
+
+test("guarded devmem preparation skips unknown words and never writes an unverified address", async () => {
+  const calls = [];
+  const g = new RealGoggles();
+  g.need = () => ({ sh: async cmd => {
+    calls.push(cmd);
+    if (cmd === SELINUX_QUERY) return { code: 1, out: "Permission denied\n" };
+    return { code: 0, out: "0xdeadbeef\n" };
+  } });
+  assert.equal(await g.makePermissive(), false);
+  assert.ok(calls.includes("busybox devmem 0x17b6648 32 2>&1"));
+  assert.ok(calls.includes("busybox devmem 0x17e6888 32 2>&1"));
+  assert.ok(!calls.some(cmd => / 8 0x00$/.test(cmd)), "no enforce byte was written");
+});
+
 test("N3 state is not ready without a root shell, and names the reason", async () => {
   const g = new RealGoggles();
   g.need = () => ({ usb: {}, sh: async cmd => {
