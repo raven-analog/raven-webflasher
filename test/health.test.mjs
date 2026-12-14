@@ -49,7 +49,7 @@ async function installN3(after, { before, target = "vendor", roOk = true, commit
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.status = async () => before ?? { last_crash: "old crash" };
   g.need = () => ({ usb: {}, sh: async () => ({ code: 0, out: "" }) });
-  g.makePermissive = async () => { events.push("permissive"); return permissive; };
+  g.makeN3Permissive = async () => { events.push("permissive"); return permissive; };
   g.tgd = async (args) => {   // the staged tgd over su:s0 (commit); throws tgd's own error on failure
     events.push("tgd:" + args);
     if (commitError) throw new Error(`tgd commit: ${commitError}`);

@@ -191,6 +191,23 @@ export class RealGoggles implements Goggles {
     if (r.error) throw new Error(r.error);   // success is any processed reply (0xe8 or 0x00), not just 0x00
   }
 
+  /** Run a short command in dji_services and recover its stdout/stderr through unique files in
+   *  /data/dji. The service lane itself returns only "processed", never command output or status.
+   *  Unique names make a command that did not run indistinguishable from neither a stale success
+   *  nor a previous probe; the ADB shell only reads and removes the result files. */
+  private async serviceCapture(cmd: string): Promise<{ out: string; err: string }> {
+    const token = Math.random().toString(36).slice(2, 9);
+    const stem = `/data/dji/.rd${token}`;
+    await this.service(`${cmd} >${stem}o 2>${stem}e`);
+    const mark = "@@RAVEN_STDERR@@";
+    const r = await this.need().sh(`cat ${stem}o 2>/dev/null; printf '\\n${mark}\\n'; ` +
+      `cat ${stem}e 2>/dev/null; rm -f ${stem}o ${stem}e`);
+    const split = r.out.indexOf(`\n${mark}\n`);
+    return split < 0 ? { out: r.out.trim(), err: "result marker missing" } : {
+      out: r.out.slice(0, split).trim(), err: r.out.slice(split + mark.length + 2).trim(),
+    };
+  }
+
   /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
   private tryRemount(mode: MountMode) {
     return remountVendor((cmd) => this.need().sh(cmd), mode);
@@ -227,6 +244,30 @@ export class RealGoggles implements Goggles {
         const word = (await dev.sh(`busybox devmem ${a} 32 2>&1`)).out.trim().toLowerCase();
         if (word === SELINUX_PERMISSIVE_WORD || (await this.selinuxMode()) === "Permissive") return true;
         await wait(300);
+      }
+    }
+    return false;
+  }
+
+  /** N3 variant of the guarded devmem route. tgd boot performs this mapping in dji_services; the
+   *  hardware run proved the su:s0 ADB domain cannot perform the same probe. Read and write in
+   *  dji_services, carry only the output back through /data/dji, and require an exact word readback. */
+  private async makeN3Permissive(log: (s: string) => void = () => {}): Promise<boolean> {
+    for (const a of SELINUX.addrs) {
+      const read = await this.serviceCapture(`busybox devmem ${a} 32`);
+      const word = read.out.trim().toLowerCase();
+      if (!SELINUX.sigs.includes(word)) {
+        log(`N3 SELinux probe ${a}: ${read.err || read.out || "no output"}`);
+        continue;
+      }
+      if (word === SELINUX_PERMISSIVE_WORD) return true;
+      const target = "0x" + (parseInt(a, 16) + SELINUX.enforceOffset).toString(16);
+      await this.service(`busybox devmem ${target} 8 0x00`);
+      for (let i = 0; i < 10; i++) {
+        const verify = await this.serviceCapture(`busybox devmem ${a} 32`);
+        if (verify.out.trim().toLowerCase() === SELINUX_PERMISSIVE_WORD) return true;
+        if (i === 9) log(`N3 SELinux readback ${a}: ${verify.err || verify.out || "no output"}`);
+        else await wait(300);
       }
     }
     return false;
@@ -353,9 +394,9 @@ export class RealGoggles implements Goggles {
     o.step("prepare");
     const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
-    log("preparing N3 SELinux through the signature-checked /dev/mem route…");
-    if (!(await this.makePermissive())) throw new Error(
-      "N3 SELinux could not be made permissive: neither known selinux_state address matched and read back as permissive. Nothing was written to /vendor.");
+    log("preparing N3 SELinux through the signature-checked dji_services /dev/mem route…");
+    if (!(await this.makeN3Permissive(log))) throw new Error(
+      "N3 SELinux could not be made permissive from dji_services: neither known selinux_state address matched and read back as permissive. Nothing was written to /vendor.");
     log("SELinux is permissive until the next reboot");
     const before = await this.status().catch(() => null);
     if (before?.session?.running) {
@@ -491,7 +532,7 @@ export class RealGoggles implements Goggles {
 
   async uninstall(purge: boolean, log: (s: string) => void) {
     const st = await this.requireReady();
-    if (st.model === "N3" && !(await this.makePermissive()))
+    if (st.model === "N3" && !(await this.makeN3Permissive(log)))
       throw new Error("N3 SELinux could not be made permissive; uninstall did not start.");
     if (!(await this.status())) { log("RAVEN is not installed"); return; }
     log(purge ? "removing RAVEN and its saved channels…" : "removing RAVEN (saved channels are kept)…");
@@ -524,7 +565,7 @@ export class RealGoggles implements Goggles {
     const dev = this.need();
     const id = identify((await dev.sh(IDENTITY_QUERY)).out);
     if (id.model === "N3") {
-      if (!(await this.makePermissive())) throw new Error("N3 SELinux could not be made permissive; the RAM session was left unchanged.");
+      if (!(await this.makeN3Permissive())) throw new Error("N3 SELinux could not be made permissive; the RAM session was left unchanged.");
       // The RAM trial's session runs in dji_services and the current symlink lives under /vendor:
       // end it over the service lane with /vendor briefly open (two-domain).
       let open = false;
