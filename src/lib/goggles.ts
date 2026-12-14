@@ -187,10 +187,24 @@ export class RealGoggles implements Goggles {
     if (r.reply !== 0x00) throw new Error(r.error ?? "The N3 service command was refused.");
   }
 
-  /** Remount /vendor from the ADB shell (u:r:su:s0) and verify it through /proc/mounts. */
-  private async remount(mode: MountMode): Promise<void> {
-    const r = await remountVendor((cmd) => this.need().sh(cmd), mode);
-    if (!r.ok) throw new Error(`Could not remount /vendor ${mode} (now ${r.observed}${r.out ? `: ${r.out}` : ""}).`);
+  /** Remount /vendor from the ADB shell (u:r:su:s0), verified through /proc/mounts. Never throws. */
+  private tryRemount(mode: MountMode) {
+    return remountVendor((cmd) => this.need().sh(cmd), mode);
+  }
+
+  /** Open /vendor for writing. Throws if the verified read-back is not rw: the install cannot
+   *  proceed, and nothing has been written, so /vendor is left as it was. */
+  private async openVendor(): Promise<void> {
+    const r = await this.tryRemount("rw");
+    if (!r.ok) throw new Error(`Could not remount /vendor read-write (now ${r.observed}${r.out ? `: ${r.out}` : ""}).`);
+  }
+
+  /** Restore /vendor to read-only, retrying once. Warns but never throws: a transient read-back must
+   *  not turn a healthy install into a failure, yet /vendor must never be left writable in silence. */
+  private async closeVendor(log: (s: string) => void): Promise<void> {
+    let r = await this.tryRemount("ro");
+    if (!r.ok) r = await this.tryRemount("ro");
+    if (!r.ok) log(`WARNING: /vendor is still ${r.observed} and should be read-only — reboot the goggles to restore it (${r.out || "no mount output"}).`);
   }
 
   /** Permissive until the next reboot (installing needs it); fw 01.00.1600 only. G3 route. */
@@ -345,7 +359,7 @@ export class RealGoggles implements Goggles {
     const previous = before?.dir ?? (typeof before?.version === "string" ? before.version : null);
     let open = false;
     try {
-      await this.remount("rw"); open = true;
+      await this.openVendor(); open = true;
       await this.service(`${RAVEN.stageTgd} commit ${RAVEN.stage}${ram ? " --ram" : ""}`);
       await this.need().sh(`${RAVEN.tgd} journal ${shq(`${ram ? "RAM install" : "install"} ${pkg.dir} by the web flasher (N3 two-domain)`)} >/dev/null 2>&1`);
 
@@ -359,7 +373,7 @@ export class RealGoggles implements Goggles {
       if (healthy(after)) {
         o.step("finish");
         if (previous && !ram) { await this.service(`${RAVEN.tgd} finalize`); log(`removed the previous version ${previous}`); }
-        await this.remount("ro"); open = false;
+        await this.closeVendor(log); open = false;
         log(`${pkg.dir} is running and healthy`);
         return { ok: true, rolledBack: false, dir: pkg.dir };
       }
@@ -378,11 +392,11 @@ export class RealGoggles implements Goggles {
       } else {
         await this.service(`${RAVEN.tgd} stop`).catch(() => {});
       }
-      await this.remount("ro"); open = false;
+      await this.closeVendor(log); open = false;
       return { ok: false, rolledBack, error };
     } finally {
       // never leave /vendor writable, whatever failed above
-      if (open) await this.remount("ro").catch((e) => log(`warning: could not restore /vendor read-only: ${e instanceof Error ? e.message : e}`));
+      if (open) await this.closeVendor(log);
     }
   }
 
@@ -455,10 +469,10 @@ export class RealGoggles implements Goggles {
       let open = false;
       try {
         await this.service(`${RAVEN.tgd} stop`).catch(() => {});
-        await this.remount("rw"); open = true;
+        await this.openVendor(); open = true;
         await this.service(`${RAVEN.tgd} uninstall${purge ? " --purge" : ""}`);
       } finally {
-        if (open) await this.remount("ro").catch((e) => log(`warning: could not restore /vendor read-only: ${e instanceof Error ? e.message : e}`));
+        if (open) await this.closeVendor(log);
       }
       log("removed; the stock UI is running");
       log("restart the goggles once to finish (radio fully stock)");
@@ -482,8 +496,8 @@ export class RealGoggles implements Goggles {
       // The RAM trial's session runs in dji_services and the current symlink lives under /vendor:
       // end it over the service lane with /vendor briefly open (two-domain).
       let open = false;
-      try { await this.remount("rw"); open = true; await this.service(`${RAVEN.tgd} leave-ram`); }
-      finally { if (open) await this.remount("ro").catch(() => {}); }
+      try { await this.openVendor(); open = true; await this.service(`${RAVEN.tgd} leave-ram`); }
+      finally { if (open) await this.closeVendor(() => {}); }
     } else {
       await this.tgd("leave-ram");
     }

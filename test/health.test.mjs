@@ -41,21 +41,25 @@ test("only a healthy session advances to finish and arms boot", async () => {
 
 // N3: SELinux stays Enforcing, so the /vendor writes run over the dji_services service lane
 // (g.service), bracketed by a su:s0 remount of /vendor (g.remount). The two-domain install.
-async function installN3(after, { before, target = "vendor" } = {}) {
+async function installN3(after, { before, target = "vendor", roOk = true } = {}) {
   const g = new RealGoggles();
-  const steps = [], events = [];
+  const steps = [], events = [], logs = [];
   g.pkgs.set("test", { dir: "test", files: [] });
   g.upload = async () => { events.push("upload"); };
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.status = async () => before ?? { last_crash: "old crash" };
   g.need = () => ({ usb: {}, sh: async () => ({ code: 0, out: "" }) });
   g.service = async cmd => { events.push("service:" + cmd); };
-  g.remount = async mode => { events.push("remount:" + mode); };
+  g.tryRemount = async mode => {   // the verified /vendor remount seam (vendor.ts in production)
+    events.push("remount:" + mode);
+    const ok = mode === "rw" ? true : roOk;
+    return { ok, mode, out: ok ? "" : "mount: '/vendor' not user mountable", observed: ok ? mode : "rw" };
+  };
   g.waitHealthy = async () => after;
   const result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {} } }, {
-    target, bootStart: false, log() {}, step: s => steps.push(s), progress() {},
+    target, bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
   });
-  return { result, steps, events };
+  return { result, steps, events, logs };
 }
 
 test("N3 install opens /vendor read-write, writes from dji_services, then closes it read-only", async () => {
@@ -84,4 +88,11 @@ test("N3 rollback runs over the service lane when a previous version was present
   assert.equal(result.rolledBack, true);
   assert.ok(events.some(e => e.includes("rollback")), "rollback ran over the service lane");
   assert.equal(events.at(-1), "remount:ro");
+});
+
+test("N3 install warns, retries, and does not fail when /vendor can't be returned to read-only", async () => {
+  const { result, events, logs } = await installN3({ session: { running: true, info: "healthy=1" } }, { roOk: false });
+  assert.equal(result.ok, true, "a healthy install is not failed by a flaky ro read-back");
+  assert.ok(logs.some(l => /WARNING/.test(l) && /read-only/.test(l)), "it warns that /vendor is still writable");
+  assert.equal(events.filter(e => e === "remount:ro").length, 2, "the ro remount is retried once");
 });
