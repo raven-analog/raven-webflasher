@@ -5,7 +5,7 @@
   import MenuDemo from "../components/MenuDemo.svelte";
   import Pipeline from "../components/Pipeline.svelte";
   import N3Feedback from "../components/N3Feedback.svelte";
-  import { models } from "../lib/models.ts";
+  import { ENABLE_N3, models } from "../lib/models.ts";
 
   const steps = [
     { t: "Plug in", d: "Connect the goggles to a computer with a USB-C cable and power them on." },
@@ -13,12 +13,22 @@
     { t: "Try or install", d: "Try it in RAM, or install it so it starts at every boot. Update later with one click." },
   ];
   const faq = [
-    { q: "Which goggles and firmware?", a: `G3 Beta supports stock firmware ${models.G3.firmware}. N3 Early Alpha is on ${models.N3.firmware} only. The flasher detects both models and can install on both; the N3 build is bring-up on the test channel and may not show a picture yet.` },
-    { q: "What about the Goggles N3?", a: "The N3 tooling is still under development and not ready for general use. Don't flash N3 goggles unless you know exactly what you're doing and can recover them yourself. If you're unsure, wait for a release that lists the N3 as supported." },
+    {
+      q: "Which goggles and firmware?",
+      a: ENABLE_N3
+        ? `G3 Beta supports stock firmware ${models.G3.firmware}. N3 Early Alpha is on ${models.N3.firmware} only. The flasher detects both models and can install on both; the N3 build is bring-up on the test channel and may not show a picture yet.`
+        : `DJI Goggles 3 on stock firmware ${models.G3.firmware}. The flasher checks your model and firmware automatically over USB.`,
+    },
+    ...(ENABLE_N3 ? [{ q: "What about the Goggles N3?", a: "The N3 tooling is still under development and not ready for general use. Don't flash N3 goggles unless you know exactly what you're doing and can recover them yourself. If you're unsure, wait for a release that lists the N3 as supported." }] : []),
     { q: "Which setups are supported?", a: "For now only fully stock goggles. tinkerglass isn't supported yet: adding RAVEN to tinkerglass is coming later. Until then, remove tinkerglass before you install RAVEN. Other mods, mod loaders or modified firmware are not supported: the flasher looks for them and installs nothing next to them." },
     { q: "How do I remove RAVEN?", a: "Open the flasher, connect the goggles and click Remove RAVEN (under On the goggles). Then restart the goggles once (off and on): they are fully stock again. Your saved channels stay on the goggles in case you install RAVEN again." },
     { q: "Can I update the DJI firmware?", a: "Remove RAVEN before changing DJI firmware. Each model needs a specific firmware version. Check compatibility before updating." },
-    { q: "What do I need on the goggles first?", a: `Nothing. The flasher tells the model from the goggles' own answers over USB and turns on ADB itself: on G3, and on N3 with firmware ${models.N3.firmware}. Both can start installation; on N3 (Early Alpha) only a RAM trial or a non-persistent install, with start-at-boot off. If tinkerglass or another mod is installed, the flasher says so and installs nothing until it is removed.` },
+    {
+      q: "What do I need on the goggles first?",
+      a: ENABLE_N3
+        ? `Nothing. The flasher tells the model from the goggles' own answers over USB and turns on ADB itself: on G3, and on N3 with firmware ${models.N3.firmware}. Both can start installation; on N3 (Early Alpha) only a RAM trial or a non-persistent install, with start-at-boot off. If tinkerglass or another mod is installed, the flasher says so and installs nothing until it is removed.`
+        : `Nothing. The flasher turns on ADB itself on Goggles 3 and handles installation automatically. If tinkerglass or another mod is installed, the flasher says so and installs nothing until it is removed.`,
+    },
     { q: "Does it change the goggles' system?", a: "No. RAVEN never writes the system partition. It installs in its own folder, adds one entry (ANALOG in Select Aircraft), and a failed start rolls back by itself. Hold BACK while powering on to skip it for one boot." },
     { q: "Windows: \"Unable to claim interface\"?", a: "The goggles' service interface still has the libusb-win32 driver (installed by DJI Assistant or an earlier Zadig use), and Chrome and Edge can only open WinUSB. Fix it once with Zadig (zadig.akeo.ie): Options → List All Devices, pick \"BULK Interface (Interface 4)\" (USB ID 2CA3 0020 04), choose WinUSB, click Replace Driver. Unplug the goggles, plug them in and connect again. DJI Assistant may need its own driver back later: put Interface 4 back to libusb-win32 in Zadig." },
     { q: "Can I use my phone?", a: "Not for installing: the flasher needs WebUSB on a computer (Chrome or Edge on Windows, macOS, Linux or ChromeOS)." },
@@ -44,7 +54,7 @@
       <p class="lead up" style="--d:220ms">Receive 5.8 GHz analog video with the radio already in your goggles. The flasher detects your model and firmware over USB.</p>
       <div class="chips up" style="--d:300ms">
         <a href="#how"><b>G3</b> Beta</a>
-        <a class="alpha" href="#n3"><b>N3</b> Early Alpha</a>
+        {#if ENABLE_N3}<a class="alpha" href="#n3"><b>N3</b> Early Alpha</a>{/if}
       </div>
       <div class="ctas up" style="--d:380ms">
         {#if canFlash}
@@ -65,7 +75,7 @@
   </div>
 </section>
 
-<div id="n3" class="wrap"><N3Feedback /></div>
+{#if ENABLE_N3}<div id="n3" class="wrap"><N3Feedback /></div>{/if}
 
 <section id="features" class="wrap sec demo-sec">
   <h2 use:reveal>See it in the goggles</h2>

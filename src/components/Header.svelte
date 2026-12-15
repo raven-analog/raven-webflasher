@@ -1,10 +1,12 @@
 <script lang="ts">
   import { go } from "../lib/route.svelte.ts";
+  import { ENABLE_N3 } from "../lib/models.ts";
   let { flasher }: { flasher: boolean } = $props();
+  const brandAlt = ENABLE_N3 ? "RAVEN — Analog FPV for G3 and N3" : "RAVEN — Analog FPV for G3";
 </script>
 
 <header class="top">
-  <a class="brand" href="/" onclick={(e) => go("/", e)}><img src="/raven-dark.png" alt="RAVEN — Analog FPV for G3 and N3" /></a>
+  <a class="brand" href="/" onclick={(e) => go("/", e)}><img src="/raven-dark.png" alt={brandAlt} /></a>
   {#if flasher}<span class="tag">Flasher</span>{/if}
   <nav>
     {#if !flasher}

@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { ENABLE_N3 } from "../lib/models.ts";
   const SOURCE = "https://github.com/raven-analog/raven-webflasher";
+  const title = ENABLE_N3 ? "RAVEN — Analog FPV for G3 and N3" : "RAVEN — Analog FPV for G3";
 </script>
 
 <footer class="foot">
-  <span>RAVEN — Analog FPV for G3 and N3 · made by StanW and Twotoz</span>
+  <span>{title} · made by StanW and Twotoz</span>
   <span>Installer and runtime based on <a href="https://github.com/tinkerglass-org/tinkerglass" target="_blank" rel="noreferrer">tinkerglass</a> (toolya — <a href="https://toolya.dev" target="_blank" rel="noreferrer">https://toolya.dev</a>)</span>
   <span class="r"><a href={SOURCE} target="_blank" rel="noreferrer">Source</a> · Not affiliated with DJI. DJI is a trademark of SZ DJI Technology Co., Ltd.</span>
 </footer>

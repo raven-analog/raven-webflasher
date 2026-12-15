@@ -2,7 +2,7 @@
   import { compareVersions } from "../lib/version.ts";
   import { fetchBuilds, loadBuild, type Build, type Bundle } from "../lib/builds.ts";
   import { makeGoggles, type GogState, type Step } from "../lib/goggles.ts";
-  import { models, compatible } from "../lib/models.ts";
+  import { ENABLE_N3, models, compatible } from "../lib/models.ts";
   import N3Feedback from "../components/N3Feedback.svelte";
   import { mockBuilds, mockLoad } from "../lib/mock.ts";
   import GoggleStatus, { type Status } from "../components/GoggleStatus.svelte";
@@ -33,10 +33,10 @@
 
   const usb = typeof navigator !== "undefined" && "usb" in navigator;
   // only builds with a standalone package (RAVEN with its own runtime) can be installed here
-  const matching = $derived(builds.filter((b) => st && compatible(st, b)));
+  const matching = $derived(builds.filter((b) => st && (ENABLE_N3 || (b.model ?? "G3") !== "N3") && compatible(st, b)));
   const visible = $derived(matching.filter((b) => showTest || b.channel !== "test"));
-  // G3 and N3 (on their tested firmware) install; anything else is a read-only compatibility check
-  const detectionOnly = $derived(st && ((st.model !== "G3" && st.model !== "N3") || !st.firmwareOk));
+  // G3 (and N3 when ENABLE_N3 is true) on tested firmware install; anything else is read-only
+  const detectionOnly = $derived(st && ((st.model !== "G3" && (!ENABLE_N3 || st.model !== "N3")) || !st.firmwareOk));
   const sel = $derived(visible.find((b) => b.id === selId) ?? null);
   const blocked = $derived(!st ? "not connected"
     : st.mode.route === "blocked" ? st.mode.reason
@@ -80,7 +80,7 @@
   // model or untested firmware lands on the detection-only card. No model is chosen by hand.
   const connect = () => guard("Connecting…", async () => {
     trace = [];
-    await gog.connect(note, "auto"); await refresh(); screen = "pick";
+    await gog.connect(note, ENABLE_N3 ? "auto" : "G3"); await refresh(); screen = "pick";
   });
 
   async function start(target: "ram" | "vendor") {
@@ -218,23 +218,25 @@
             <div class="connect-actions">
               <button class="btn red big" onclick={connect} disabled={!!busy}>{busy || "Connect goggles"}</button>
             </div>
-            <p class="about">The flasher tells a Goggles 3 from a Goggles N3 by the goggles' own answers over USB, then does the rest on its own. With ADB off it turns on root ADB until the next restart; on N3 {models.N3.firmware} that goes through a bug in the stock log export.</p>
+            <p class="about">{ENABLE_N3
+              ? `The flasher tells a Goggles 3 from a Goggles N3 by the goggles' own answers over USB, then does the rest on its own. With ADB off it turns on root ADB until the next restart; on N3 ${models.N3.firmware} that goes through a bug in the stock log export.`
+              : `The flasher connects to your DJI Goggles 3 over USB and handles everything automatically. With ADB off it turns on root ADB until the next restart.`}</p>
             {#if trace.length}
               <div class="trace" aria-live="polite">{#each trace as line}<span>{line}</span>{/each}</div>
             {/if}
           {/if}
           <div class="check">
             <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
-            <span>N3 Early Alpha · {models.N3.firmware} only · RAM only (bring-up)</span>
+            {#if ENABLE_N3}<span>N3 Early Alpha · {models.N3.firmware} only · RAM only (bring-up)</span>{/if}
           </div>
           <div class="msg support">Use stock firmware. Remove tinkerglass and other mods before installing RAVEN on G3.</div>
-          <div class="msg n3"><p class="n3-head"><b>Goggles N3</b><span class="pill test">In development</span></p>The tooling is still under development. Don't flash N3 goggles unless you know exactly what you're doing and can recover them yourself.</div>
+          {#if ENABLE_N3}<div class="msg n3"><p class="n3-head"><b>Goggles N3</b><span class="pill test">In development</span></p>The tooling is still under development. Don't flash N3 goggles unless you know exactly what you're doing and can recover them yourself.</div>{/if}
         </div>
       </section>
 
     {:else if screen === "pick" && st && detectionOnly && st.mode.route === "blocked"}
       <section class="col detection enter">
-        {#if st.model === "N3"}<N3Feedback />{/if}
+        {#if ENABLE_N3 && st.model === "N3"}<N3Feedback />{/if}
         <div class="card noloader">
           <h3>{st.model === "Unknown" ? "Model unconfirmed" : "Detection only"}</h3>
           <p>{st.mode.reason}</p>

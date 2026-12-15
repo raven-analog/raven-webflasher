@@ -6,9 +6,11 @@
   import Flasher from "./pages/Flasher.svelte";
   import Unsupported from "./pages/Unsupported.svelte";
   import { hasWebUsb, isMobile } from "./lib/env.ts";
+  import { ENABLE_N3 } from "./lib/models.ts";
 
   const flasher = $derived(route.path.replace(/\/+$/, "") === "/flasher");
-  $effect(() => { document.title = flasher ? "RAVEN Flasher" : "RAVEN — Analog FPV for G3 and N3"; });
+  const siteTitle = ENABLE_N3 ? "RAVEN — Analog FPV for G3 and N3" : "RAVEN — Analog FPV for G3";
+  $effect(() => { document.title = flasher ? "RAVEN Flasher" : siteTitle; });
 </script>
 
 <div class="page">
