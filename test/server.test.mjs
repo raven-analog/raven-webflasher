@@ -53,6 +53,14 @@ test("channel falls back to the release kind", () => {
   assert.equal(checkEntry(e, { tag_name: "latest" }).channel, "latest");
 });
 
+test("rejects invalid standalone sizes in checkEntry", () => {
+  const shaOk = "a".repeat(64);
+  assert.equal(checkEntry({ id: "raven-zero", standalone: { size: 0, sha256: shaOk } }, null), null);
+  assert.equal(checkEntry({ id: "raven-neg", standalone: { size: -10, sha256: shaOk } }, null), null);
+  assert.equal(checkEntry({ id: "raven-float", standalone: { size: 1.5, sha256: shaOk } }, null), null);
+  assert.equal(checkEntry({ id: "raven-huge", standalone: { size: 512 * 1024 * 1024, sha256: shaOk } }, null), null);
+});
+
 test("the N3 RAM descriptor is passed through for an N3 entry, and only when complete", () => {
   const ram = {
     root: "/data/raven/ram", data_root: "/data/raven", run_root: "/data/raven/run",

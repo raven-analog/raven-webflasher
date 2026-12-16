@@ -43,3 +43,33 @@ test("refuses a file that doesn't match its index entry, a missing one, a bad pa
   await assert.rejects(readPackage(zip([["index", Buffer.from(index(evil))], ["files/bin/tgd", tgd]])), /bad path/);
   await assert.rejects(readPackage(zip([["index", Buffer.from("tinkerglass-index 1\n")]])), /not a RAVEN/);
 });
+
+test("refuses duplicate entries, extra unindexed files, damaged directory bounds, and deflate overflow", async () => {
+  await assert.rejects(
+    readPackage(zip([["index", Buffer.from(index(files))], ["files/bin/tgd", tgd], ["files/bin/tgd", tgd], ["files/boot.rc", rc]])),
+    /duplicate zip entry/
+  );
+  await assert.rejects(
+    readPackage(zip([["index", Buffer.from(index([...files, ["boot.rc", rc, "0644"]]))], ["files/bin/tgd", tgd], ["files/boot.rc", rc]])),
+    /duplicate index entry/
+  );
+  await assert.rejects(
+    readPackage(zip([["index", Buffer.from(index(files))], ["files/bin/tgd", tgd], ["files/boot.rc", rc], ["files/extra.bin", Buffer.from("surprise")]])),
+    /unindexed file/
+  );
+  // Claim a compressed stream expands to fewer bytes than it actually produces
+  const huge = Buffer.alloc(4096, 0x41);
+  const badZip = Buffer.from(zip([["index", Buffer.from(index(files))], ["files/bin/tgd", tgd], ["files/boot.rc", huge, true]]));
+  // Patch boot.rc uncompressed size in central directory (last entry before EOCD) to 10 bytes
+  const eocdOff = badZip.length - 22;
+  const cdOff = badZip.readUInt32LE(eocdOff + 16);
+  let p = cdOff;
+  for (let i = 0; i < 2; i++) p += 46 + badZip.readUInt16LE(p + 28) + badZip.readUInt16LE(p + 30) + badZip.readUInt16LE(p + 32);
+  badZip.writeUInt32LE(10, p + 24);
+  await assert.rejects(readPackage(new Uint8Array(badZip)), /exceeds declared size/);
+
+  // Damaged central directory bounds
+  const trunc = Buffer.from(zip([["index", Buffer.from(index(files))]]));
+  trunc.writeUInt32LE(0x7fffffff, trunc.length - 10);
+  await assert.rejects(readPackage(new Uint8Array(trunc)), /damaged zip directory/);
+});

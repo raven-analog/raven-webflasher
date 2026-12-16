@@ -90,7 +90,11 @@
     if (st.mode.route === "blocked") { error = `${st.mode.reason} Nothing was installed.`; return; }
     run = { build: b, target, remove: false, phase: "download", pct: 0, log: [] };
     screen = "install";
-    const log = (s: string) => { run!.log = [...run!.log.slice(-200), s]; };
+    const log = (s: string) => {
+      const ts = new Date().toISOString().slice(11, 19);
+      run!.log = [...run!.log.slice(-200), `[${ts}] ${s}`];
+    };
+    log(`starting ${target} for ${b.id} (${b.channel}, ${b.model ?? "G3"})`);
     try {
       let bundle = bundles.get(b.id);
       if (!bundle) {
@@ -123,7 +127,11 @@
     if (!st) return;
     run = { build: null, target: "vendor", remove: true, phase: "upload", pct: 0, log: [] };
     screen = "install";
-    const log = (s: string) => { run!.log = [...run!.log.slice(-200), s]; };
+    const log = (s: string) => {
+      const ts = new Date().toISOString().slice(11, 19);
+      run!.log = [...run!.log.slice(-200), `[${ts}] ${s}`];
+    };
+    log("starting RAVEN removal");
     try {
       await gog.uninstall(purge, log);
       run.ok = true;
@@ -138,7 +146,9 @@
 
   const leaveRam = () => guard("Ending the RAM try…", async () => { await gog.leaveRam(); await refresh(); });
   const diagnosticLog = () => [
+    `Timestamp: ${new Date().toISOString()}`,
     ...(st ? [`Model: ${st.model}`, `Firmware: ${st.firmware}`, `Firmware supported: ${st.firmwareOk}`] : []),
+    ...(run?.build ? [`Build: ${run.build.id} (${run.build.channel})`, `Target: ${run.target}`, `Phase: ${run.phase}`, `Outcome: ${run.ok === undefined ? "in-progress" : run.ok ? "ok" : run.rolledBack ? "rolled-back" : "failed"}`] : []),
     "Connection:", ...trace,
     ...(st?.selinux ? [selinuxDetails(st.selinux)] : []),
   ].join("\n");
@@ -172,7 +182,7 @@
     if (screen === "done" && run) {
       if (n3TrialStarted) return { kind: "trial", title: "N3 trial started", sub: "Picture unconfirmed" };
       return run.ok
-        ? { kind: "ok", title: run.remove ? "RAVEN removed" : "Ready to fly", sub: run.remove ? "Back to stock digital." : "Select Aircraft → ANALOG" }
+        ? { kind: "ok", title: run.remove ? "RAVEN removed" : "Installation complete", sub: run.remove ? "Restart the goggles once to return to stock." : "Confirm live picture: Select Aircraft → ANALOG" }
         : { kind: "fail", title: run.rolledBack ? "Rolled back" : "That did not work", sub: run.rolledBack ? "Your previous version is back." : "The log on the left says why." };
     }
     if (st && detectionOnly) {
@@ -351,8 +361,8 @@
             {:else}
               <h1>{run.ok ? (run.remove ? "RAVEN removed" : run.target === "ram" ? `${run.build?.title} runs from RAM` : `${run.build?.title} is installed`)
                 : run.rolledBack ? "Health check failed: your previous version is back" : "That did not work"}</h1>
-              <p>{run.ok ? (run.remove ? "The stock UI is running. Restart the goggles once (off and on) to finish: that also returns the radio fully to stock." : run.target === "ram" ? "Try it now: Select Aircraft → ANALOG. A reboot brings back what you had."
-                : `${st?.bootStart ? "Starts at every boot. " : ""}In the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
+              <p>{run.ok ? (run.remove ? "The stock UI is running. Restart the goggles once (off and on) to finish: that also returns the radio fully to stock." : run.target === "ram" ? "Try it now: Select Aircraft → ANALOG and confirm the live picture in the goggles. A reboot brings back what you had."
+                : `${st?.bootStart ? "Starts at every boot. " : ""}Confirm the live picture in the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
                 : run.error ?? ""}</p>
             {/if}
           </div>

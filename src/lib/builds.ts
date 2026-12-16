@@ -38,12 +38,29 @@ export interface RamDescriptor {
 /** A downloaded, checked build. */
 export interface Bundle { build: Build; zip: Uint8Array }
 
-export async function fetchBuilds(): Promise<Build[]> {
-  const r = await fetch("/api/builds");
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const CHANNELS = new Set<Channel>(["stable", "latest", "test"]);
+
+function isValidBuild(v: unknown): v is Build {
+  if (!v || typeof v !== "object") return false;
+  const b = v as Partial<Build>;
+  if (typeof b.id !== "string" || !b.id || !CHANNELS.has(b.channel as Channel)) return false;
+  if (!b.standalone || typeof b.standalone.url !== "string" || !b.standalone.url) return false;
+  if (!Number.isSafeInteger(b.standalone.size) || b.standalone.size <= 0) return false;
+  if (!SHA256_RE.test(b.standalone.sha256)) return false;
+  return Array.isArray(b.firmware);
+}
+
+export async function fetchBuilds(signal?: AbortSignal): Promise<Build[]> {
+  const timeout = AbortSignal.timeout(15_000);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const r = await fetch("/api/builds", { signal: combined });
   if (!r.ok) throw new Error(`build list: HTTP ${r.status}`);
   const j = await r.json();
   if (j.schema !== 1 || !Array.isArray(j.builds)) throw new Error("build list: unknown format");
-  return j.builds as Build[];
+  const builds = (j.builds as unknown[]).filter(isValidBuild);
+  if (builds.length !== j.builds.length) throw new Error("build list: malformed build entry");
+  return builds;
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
@@ -51,27 +68,48 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Download a build's standalone package, checked against its sha256. */
-export async function loadBuild(b: Build, progress: (done: number, total: number) => void): Promise<Bundle> {
+/** Download a build's standalone package, checked against its declared size and sha256. */
+export async function loadBuild(b: Build, progress: (done: number, total: number) => void, signal?: AbortSignal): Promise<Bundle> {
   const pkg = b.standalone;
-  if (!pkg) throw new Error(`${b.title} has no standalone package`);
-  const r = await fetch(pkg.url);
-  if (!r.ok || !r.body) throw new Error(`download ${b.id}: HTTP ${r.status}`);
-  const total = Number(r.headers.get("content-length")) || pkg.size;
-  const reader = r.body.getReader();
-  const parts: Uint8Array[] = [];
-  let done = 0;
-  for (;;) {
-    const { done: end, value } = await reader.read();
-    if (end) break;
-    parts.push(value);
-    done += value.length;
-    progress(done, total);
+  if (!pkg || !pkg.url || !Number.isSafeInteger(pkg.size) || pkg.size <= 0 || !SHA256_RE.test(pkg.sha256))
+    throw new Error(`${b.title} has no valid standalone package`);
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(signal?.reason ?? new Error("download cancelled"));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => ctrl.abort(new Error(`download ${b.id}: stalled`)), 30_000);
+  };
+  try {
+    resetStall();
+    const r = await fetch(pkg.url, { signal: ctrl.signal });
+    if (!r.ok || !r.body) throw new Error(`download ${b.id}: HTTP ${r.status}`);
+    const total = Number(r.headers.get("content-length")) || pkg.size;
+    const reader = r.body.getReader();
+    const parts: Uint8Array[] = [];
+    let done = 0;
+    for (;;) {
+      resetStall();
+      const { done: end, value } = await reader.read();
+      if (end) break;
+      done += value.length;
+      if (done > pkg.size) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`download ${b.id}: size ${done} exceeds expected ${pkg.size}`);
+      }
+      parts.push(value);
+      progress(done, total);
+    }
+    if (done !== pkg.size) throw new Error(`download ${b.id}: size ${done} does not match expected ${pkg.size}`);
+    const zip = new Uint8Array(done);
+    let o = 0;
+    for (const p of parts) { zip.set(p, o); o += p.length; }
+    const sum = await sha256Hex(zip);
+    if (sum !== pkg.sha256) throw new Error(`download ${b.id}: sha256 ${sum.slice(0, 12)}… does not match the list (${pkg.sha256.slice(0, 12)}…)`);
+    return { build: b, zip };
+  } finally {
+    clearTimeout(stallTimer);
+    signal?.removeEventListener("abort", onAbort);
   }
-  const zip = new Uint8Array(done);
-  let o = 0;
-  for (const p of parts) { zip.set(p, o); o += p.length; }
-  const sum = await sha256Hex(zip);
-  if (sum !== pkg.sha256) throw new Error(`download ${b.id}: sha256 ${sum.slice(0, 12)}… does not match the list (${pkg.sha256.slice(0, 12)}…)`);
-  return { build: b, zip };
 }
