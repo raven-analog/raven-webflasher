@@ -151,7 +151,7 @@ test("N3 state reports a running RAM trial from the daemon, not from /vendor", a
   assert.equal(st.running, true);
   assert.equal(st.ram, true, "the N3 runtime is RAM only");
   assert.equal(st.raven, "v0.1.7-abc1234");
-  assert.equal(st.bootStartPossible, false, "boot start is never offered on the N3");
+  assert.equal(st.bootStartPossible, true, "the N3 now has a permanent install with boot start");
 });
 
 test("run is blocked when the goggles are not ready, surfacing the reason and diagnostics", async () => {

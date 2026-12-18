@@ -145,6 +145,7 @@
   const toggleBoot = () => guard("Changing start at power-on…", async () => { await gog.setBootStart(!st?.bootStart); await refresh(); });
 
   const leaveRam = () => guard("Ending the RAM try…", async () => { await gog.leaveRam(); await refresh(); });
+  const stopRaven = () => guard("Stopping RAVEN…", async () => { await gog.leaveRam(); await refresh(); });
   const diagnosticLog = () => [
     `Timestamp: ${new Date().toISOString()}`,
     ...(st ? [`Model: ${st.model}`, `Firmware: ${st.firmware}`, `Firmware supported: ${st.firmwareOk}`] : []),
@@ -166,7 +167,7 @@
   const order: Phase[] = ["download", "upload", "start", "finish"];
   // The N3 start check cannot tell what the wearer sees. Keep the build's model
   // available for the result even if the goggles disconnect during the refresh.
-  const n3TrialStarted = $derived(!!run?.ok && !run.remove && (run.build?.model === "N3" || st?.model === "N3"));
+  const n3TrialStarted = $derived(!!run?.ok && !run.remove && run.target === "ram" && (run.build?.model === "N3" || st?.model === "N3"));
   // what the goggles' screen on the right shows
   const status = $derived.by((): Status => {
     if (busy) return { kind: "busy", title: busy };
@@ -182,7 +183,8 @@
     if (screen === "done" && run) {
       if (n3TrialStarted) return { kind: "trial", title: "N3 trial started", sub: "Picture unconfirmed" };
       return run.ok
-        ? { kind: "ok", title: run.remove ? "RAVEN removed" : "Installation complete", sub: run.remove ? "Restart the goggles once to return to stock." : "Confirm live picture: Select Aircraft → ANALOG" }
+        ? { kind: "ok", title: run.remove ? "RAVEN removed" : "Installation complete", sub: run.remove ? "Restart the goggles once to return to stock."
+          : (st?.model ?? run.build?.model) === "N3" && run.target !== "ram" ? "Installed; starts its own analog view" : "Confirm live picture: Select Aircraft → ANALOG" }
         : { kind: "fail", title: run.rolledBack ? "Rolled back" : "That did not work", sub: run.rolledBack ? "Your previous version is back." : "The log on the left says why." };
     }
     if (st && detectionOnly) {
@@ -241,7 +243,7 @@
           {/if}
           <div class="check">
             <span>G3 Beta · {models.G3.firmware} · RAM trial or install</span>
-            {#if ENABLE_N3}<span>N3 Early Alpha · {models.N3.firmware} only · RAM only (bring-up)</span>{/if}
+            {#if ENABLE_N3}<span>N3 Early Alpha · {models.N3.firmware} only · install or RAM try (bring-up)</span>{/if}
           </div>
           <div class="msg support">Use stock firmware. Remove tinkerglass and other mods before installing RAVEN on G3.</div>
           {#if ENABLE_N3}<div class="msg n3"><p class="n3-head"><b>Goggles N3</b><span class="pill test">In development</span></p>The tooling is still under development. Don't flash N3 goggles unless you know exactly what you're doing and can recover them yourself.</div>{/if}
@@ -272,15 +274,19 @@
           </div>
         {:else}
           <div class="route alone">
-            <b>{st.model === "N3" ? (st.raven ? "RAVEN is running from RAM" : "Runs from RAM") : st.raven ? "RAVEN is on these goggles" : "Installs standalone"}</b>
+            <b>{st.model === "N3"
+              ? (st.raven ? (st.ram ? "RAVEN is running from RAM" : "RAVEN is installed") : "Install or try from RAM")
+              : st.raven ? "RAVEN is on these goggles" : "Installs standalone"}</b>
             <span>{st.model === "N3"
-              ? "The N3 trial runs from RAM and ends on reboot. RAVEN uses its own view without adding an entry to DJI’s menu."
+              ? (st.raven && !st.ram
+                ? "Install another build over it, or manage it below. The N3 runs its own analog view; there is no entry in DJI’s menu."
+                : "A permanent N3 install stays after reboot and can start at power-on; a RAM try ends on reboot. RAVEN runs its own analog view; there is no entry in DJI’s menu.")
               : st.raven
               ? "Install another build over it, or manage it below. Only ANALOG is added to Select Aircraft."
               : "RAVEN brings its own small runtime: nothing else is needed. It adds one entry to the goggles: ANALOG in Select Aircraft."}</span>
           </div>
           {#if st.mode.note}<div class="msg">{st.mode.note}</div>{/if}
-          {#if st.model === "N3"}<div class="msg warn">N3 Early Alpha supports firmware {models.N3.firmware} only. The trial can start even if the goggles show only the background. Check the picture in the goggles.</div>{/if}
+          {#if st.model === "N3"}<div class="msg warn">N3 Early Alpha supports firmware {models.N3.firmware} only. The first start loads the Sparrow2 hook and can take a few minutes; check the picture in the goggles.</div>{/if}
           <div class="msg warn">Don't upgrade or downgrade the DJI firmware while RAVEN is on the goggles. {st.model} support requires {st.model === "N3" ? models.N3.firmware : models.G3.firmware}. Remove RAVEN first if you must change firmware.</div>
           {#if blocked}<div class="msg warn">{blocked}</div>{/if}
         {/if}
@@ -324,12 +330,8 @@
         </div>
         {#if sel}<p class="notes">{#each sel.notes.split("\n") as n}<span>{n}</span>{/each}</p>{/if}
         <div class="btns">
-          {#if st.model === "N3"}
-            <button class="btn red" onclick={() => start("ram")} disabled={!sel || !!blocked || !!busy}>{sel && isOn(sel) ? "Restart analog (RAM)" : "Start analog (RAM)"}<small>runs from RAM · gone after a reboot</small></button>
-          {:else}
-            <button class="btn" onclick={() => start("ram")} disabled={!sel || !!blocked || !!busy}>Try in RAM<small>gone after a reboot</small></button>
-            <button class="btn red" onclick={() => start("vendor")} disabled={!sel || !!blocked || !!busy}>{primaryLabel(sel)}<small>stays after a reboot</small></button>
-          {/if}
+          <button class="btn" onclick={() => start("ram")} disabled={!sel || !!blocked || !!busy}>Try in RAM<small>gone after a reboot</small></button>
+          <button class="btn red" onclick={() => start("vendor")} disabled={!sel || !!blocked || !!busy}>{primaryLabel(sel)}<small>stays after a reboot</small></button>
         </div>
         <div class="opts">
           {#if st.bootStartPossible}<label><input type="checkbox" bind:checked={bootStart} /> Start RAVEN at every boot</label>{/if}
@@ -343,9 +345,12 @@
           <div class="card manage">
             <h2>On the goggles</h2>
             {#if !st.ram}<button class="row sw-row" role="switch" aria-checked={!!st.bootStart} onclick={toggleBoot} disabled={!!busy || !st.bootStartPossible}>
-              <span class="sw-text">Start at power-on<small>hold BACK at power-on to skip once</small></span>
+              <span class="sw-text">Start at power-on<small>{st.model === "N3" ? "starts the analog view automatically after boot" : "hold BACK at power-on to skip once"}</small></span>
               <span class="sw" class:on={st.bootStart} aria-hidden="true"><i></i></span>
             </button>{/if}
+            {#if st.model === "N3" && !st.ram && st.running}
+              <button class="row" onclick={stopRaven} disabled={!!busy}>Stop RAVEN now<span class="m">back to stock digital; start it again from here</span><span class="chev">›</span></button>
+            {/if}
             <button class="row" onclick={() => remove(false)} disabled={!!busy}>Remove RAVEN<span class="m">back to stock (restart the goggles afterwards); your channels are kept</span><span class="chev">›</span></button>
           </div>
         {/if}
@@ -362,7 +367,9 @@
               <h1>{run.ok ? (run.remove ? "RAVEN removed" : run.target === "ram" ? `${run.build?.title} runs from RAM` : `${run.build?.title} is installed`)
                 : run.rolledBack ? "Health check failed: your previous version is back" : "That did not work"}</h1>
               <p>{run.ok ? (run.remove ? "The stock UI is running. Restart the goggles once (off and on) to finish: that also returns the radio fully to stock." : run.target === "ram" ? "Try it now: Select Aircraft → ANALOG and confirm the live picture in the goggles. A reboot brings back what you had."
-                : `${st?.bootStart ? "Starts at every boot. " : ""}Confirm the live picture in the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
+                : (st?.model ?? run.build?.model) === "N3"
+                  ? `${st?.bootStart ? "Starts at every boot. " : ""}The N3 runs its own analog view; confirm the live picture in the goggles. There is no entry in DJI’s menu. Don't upgrade or downgrade the DJI firmware from now on: N3 support requires ${models.N3.firmware}.`
+                  : `${st?.bootStart ? "Starts at every boot. " : ""}Confirm the live picture in the goggles: Select Aircraft → ANALOG. Don't upgrade or downgrade the DJI firmware from now on: G3 support requires ${models.G3.firmware}.`)
                 : run.error ?? ""}</p>
             {/if}
           </div>
@@ -385,6 +392,7 @@
             <h2>Next</h2>
             <button class="row" onclick={() => { screen = "pick"; }}>Back to builds<span class="chev">›</span></button>
             {#if st?.ram}<button class="row" onclick={leaveRam} disabled={!!busy}>End the RAM try now<span class="m">as a reboot would</span><span class="chev">›</span></button>{/if}
+            {#if st?.model === "N3" && st.running && !st.ram}<button class="row" onclick={stopRaven} disabled={!!busy}>Stop RAVEN now<span class="m">back to stock digital</span><span class="chev">›</span></button>{/if}
             {#if st?.raven}<button class="row" onclick={() => remove(false)} disabled={!!busy}>Remove RAVEN<span class="m">back to stock; your channels are kept</span><span class="chev">›</span></button>{/if}
             <button class="row" onclick={copyLog}>Copy the log<span class="chev">›</span></button>
           </div>

@@ -9,11 +9,16 @@ build picker with its matching build already selected: a Goggles 3 on 01.00.1600
 
 Web flasher for DJI Goggles 3 (G3 Beta) and Goggles N3 (Early Alpha): pick a RAVEN build, try it in
 RAM or install it, update to a newer one. Runs in Chrome or Edge over WebUSB, nothing to install on
-the PC. N3 is Early Alpha and still in bring-up: RAVEN runs **from RAM only** (a different route
-from the G3) — the session is not installed and SELinux is never toggled, so a reboot returns the
-goggles to stock. To show VIDEO0, the flasher installs a tiny GUI-hide helper once (flat
-`/vendor/n3_hide_gui.so` via the two-domain route, and `/data/dji/raven_hidden_ui.sh`). There is no
-entry in DJI's menu on the N3; the analog view comes up on its own on VIDEO0.
+the PC. N3 is Early Alpha and still in bring-up: it can run a non-persistent **RAM try** or a
+**permanent install** that survives reboots (with optional start-at-power-on) while SELinux stays
+Enforcing. The permanent route keeps the package under `/data/raven/current` and writes its
+executable/library payload as flat `/vendor/raven_*` files via the two-domain route; the stock
+`upgrade_test` saved-command slot loads `/vendor/raven_boot.rc` via `ctl.loadrc` and starts an init
+service that runs `/system/bin/dji_glasses` with `LD_PRELOAD=/vendor/raven_bootstrap.so`, handing
+the process to the Raven boot script in `u:r:dji_services:s0`. To show
+VIDEO0, the flasher installs a tiny GUI-hide helper once (flat `/vendor/n3_hide_gui.so` via the
+two-domain route, and `/data/dji/raven_hidden_ui.sh`). There is no entry in DJI's menu on the N3;
+the analog view comes up on its own on VIDEO0.
 
 RAVEN installs **standalone**: with its own small runtime (raven-analog/raven `standalone/`,
 derived from tinkerglass), no mod loader needed. The only change in the goggles' menus is ANALOG in
@@ -48,18 +53,39 @@ build version. It checks the firmware list of each package before selection and 
 - **G3 Beta** uses `e3t_zv902`, incremental `38460`, DJI build `10.00.67.17` (01.00.1600). The
   flasher installs the `g3_1600` package: RAM trial, install, and start-at-power-on.
 - **N3 Early Alpha** uses `e3t_zv300`, incremental `29024` (01.00.0900) — its only supported
-  firmware. The flasher runs the `n3_0900` package as a **RAM-daemon trial only**, never a RAVEN
-  /vendor install: the N3's Enforcing policy forbids installing the runtime into /vendor and offers
-  no permissive toggle, so the flasher stages the receiver bins on `/data` under the root ADB shell
-  and launches `analog_view`, which loads the Sparrow2 hook, starts `rk_analogd` and draws VIDEO0
-  itself (the build's `ram` descriptor). DJI's stock GUI plane covers VIDEO0; the flasher hides it
-  with a small LD_PRELOAD helper (`public/n3-hide-gui.so`, source in `tools/n3-hide-gui.c`) that
-  runs inside `dji_glasses` via the log-export lane. The helper is installed once as a flat
-  `/vendor/n3_hide_gui.so` using the two-domain route (su remounts /vendor, dji_services writes) and
-  launched by `/data/dji/raven_hidden_ui.sh`. SELinux is never toggled; a power cycle returns the
-  goggles to stock. Start-at-power-on and the DJI-menu entry are G3 only. See
-  [raven#24](https://github.com/raven-analog/raven/pull/24) and the N3 notes in `docs/N3-PORT.md`
-  match. Preview at `/flasher?mock=n3`. The flasher can turn ADB on on 01.00.0900 only (below).
+  firmware. SELinux is never toggled. Two routes are offered:
+  - **Try in RAM:** the `n3_0900` package is staged under `/data/raven/ram` from the root ADB shell
+    and `analog_view` is launched from there; the session ends on reboot.
+  - **Install (stays after a reboot):** the full package tree is staged under
+    `/data/raven/current` and every `exec`/`lib` index entry is copied as a flat
+    `/vendor/raven_<path with / → _>` file through the two-domain route (`su` remounts `/vendor`
+    rw, `dji_services` writes over the log-export lane, `su` verifies hashes and remounts ro).
+    Boot start (optional, off or on) plants the stock `upgrade_test` saved command in
+    `/cache/upgrade_test`: `/system/bin/setprop ctl.loadrc /vendor/raven_boot.rc;
+    /system/bin/setprop dji.raven.boot 1; : upgrade_test`. At ~9 s init loads the fixed flat rc and
+    starts the `raven_boot` oneshot service, which runs `/system/bin/dji_glasses`
+    (`dji_services_exec`) with `LD_PRELOAD=/vendor/raven_bootstrap.so`; the bootstrap hands the
+    process to `/system/bin/sh /data/raven/boot_main.sh boot`, staying in `u:r:dji_services:s0`.
+    `boot_main.sh` waits 120 s for the cold boot to settle, hides DJI's GUI (the helper above),
+    clears the cached Sparrow2 hook state so the receiver reloads it from RAM, starts `analog_view`
+    from the flat `/vendor` binary and retries (up to 5 times) because the first cold-boot tune can
+    fail. The first start can take a few minutes. A foreign `/cache/upgrade_test` saved command is
+    left untouched; arming/disarming only replaces or removes Raven's own command. Updating keeps
+    the previous tree for rollback; uninstalling removes the flat `/vendor` files and the boot
+    trigger. The flat payload lives in `/vendor` and is replaced by DJI firmware updates;
+    `/data/raven` and `/cache/upgrade_test` survive OTAs. `/vendor` is always left read-only and
+    `/system` is never touched.
+  DJI's stock GUI plane covers VIDEO0; the flasher hides it with a small LD_PRELOAD helper
+  (`public/n3-hide-gui.so`, source in `tools/n3-hide-gui.c`) that runs inside `dji_glasses` via the
+  log-export lane. The helper is installed once as a flat `/vendor/n3_hide_gui.so` and launched by
+  `/data/dji/raven_hidden_ui.sh`. The script leaves that hidden `dji_glasses` process running: it
+  owns the `omc_keys` (5D joystick) uinput device the RAVEN menu reads, and because it runs outside
+  init, `init.svc.dji_glasses` stays stopped. A background helper demotes its threads to
+  `SCHED_OTHER`/nice 19 so its real-time UI/timer threads cannot preempt the receiver's
+  `SCHED_FIFO` threads. Stopping a session kills the hidden process before restoring the stock init
+  service. See [raven#24](https://github.com/raven-analog/raven/pull/24) and the N3 notes in
+  `docs/N3-PORT.md`. Preview at `/flasher?mock=n3`. The flasher can turn ADB on on 01.00.0900 only
+  (below).
 - Unknown or conflicting identities stop before the install flow. The new detection logic
   has been tested with simulated properties and still needs verification on both models.
 
@@ -117,9 +143,15 @@ ADB is still off (once ADB is on, the flasher uses the ADB interface).
 
 ## Removing RAVEN
 
-Open the flasher, connect, **Remove RAVEN** (`tgd uninstall`; saved channels are kept), then
-restart the goggles once: that also returns the radio fully to stock. For one flight without
-RAVEN: exit to digital in the RAVEN menu, or hold BACK while powering on.
+Open the flasher, connect, **Remove RAVEN** (saved channels are kept), then restart the goggles
+once: that also returns the radio fully to stock. On the N3 this disarms Raven's
+`/cache/upgrade_test` trigger (leaving any foreign/Tinkerglass/DJI saved command untouched), then
+removes `/vendor/raven_*` (including `raven_boot.rc` and `raven_bootstrap.so`), the `/data/raven`
+tree/scripts and the legacy boot hooks; if the disarm cannot be verified, the uninstall stops
+before deleting any files so no stale trigger remains. A failed N3 update rolls back the previous
+tree/flat payload and re-arms boot start only if the previous version had it on. On the G3 Remove
+runs `tgd uninstall`. For one flight without RAVEN: exit to digital in the RAVEN menu/Raven view,
+or on the G3 hold BACK while powering on.
 
 **Don't upgrade or downgrade the DJI firmware** while RAVEN is on the goggles: RAVEN works on G3
 01.00.1600 and N3 01.00.0900 only. After a firmware change the runtime skips its boot start (the
@@ -137,7 +169,8 @@ One shell round trip after connecting:
 - **any other mod:** blocked when the running stock UI preloads a library that isn't RAVEN's, a
   program runs from writable storage (`/data`, `/cache`, `/tmp`, …), or DJI's saved boot command
   slot holds a command that isn't RAVEN's (the runtime itself never overwrites such a command);
-- **RAVEN** (`/vendor/raven/current/bin/tgd status`): version, RAM try, start at power-on.
+- **RAVEN** (G3: `/vendor/raven/current/bin/tgd status`; N3: `/data/raven/current/index` plus the
+  boot-hook marker and view status): version, RAM try, permanent install, start at power-on.
 
 ## Install (`src/lib/goggles.ts`, `src/lib/package.ts`)
 
@@ -147,6 +180,16 @@ atomic swap; the session starts in the stock UI's domain; after tgd's health che
 previous version goes (`finalize`), or comes back (`rollback`); then start at power-on is armed or
 not. Remove is `tgd uninstall` (saved channels are kept). The flow follows tinkerglass'
 `host/core/src/install.ts` (AGPL-3.0-or-later).
+
+On the N3 the permanent route stages into `/data/raven/current.new`, writes the flat
+`/vendor/raven_*` payload plus the fixed `/vendor/raven_boot.rc` and
+`/vendor/raven_bootstrap.so`, swaps the tree into `/data/raven/current` after verification, starts
+`boot_main.sh` via the service lane, and waits until `analog.status` reports `mode=analog`,
+`usb=1`, `tune_error=0` and `view.status` reports `state=presenting` (up to 6 minutes for the hook
+load/retry). Boot start is armed only after that health check; a failed update restores the
+previous tree and flat payload. The boot mechanism follows the same flat Enforcing pattern as
+Tinkerglass's N3 port (`ctl.loadrc` rc + `LD_PRELOAD` bootstrap running in the stock
+`dji_glasses` domain).
 
 - `LOCAL_BUILDS=<folder>` serves `builds.json` + `raven-*-standalone.zip` from a folder instead of
   GitHub.

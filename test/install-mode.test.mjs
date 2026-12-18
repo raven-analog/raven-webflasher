@@ -67,6 +67,9 @@ test("RAVEN's own preload, programs and boot command are fine", () => {
     programs: "/data/raven/stage/files/bin/tgd",
     bootCmd: "/system/bin/setprop ctl.loadrc /vendor/raven/current/boot.rc; /system/bin/setprop dji.raven.boot 1; : upgrade_test" });
   assert.deepEqual(m, { route: "standalone" });
+  // N3 hidden UI helper and flat /vendor payload are RAVEN's own too
+  assert.deepEqual(run({ preload: "LD_PRELOAD=/vendor/n3_hide_gui.so", programs: "/vendor/raven_bin_tgd",
+    bootCmd: "/system/bin/sh /data/raven/cache_boot.sh # upgrade_test" }), { route: "standalone" });
   // a block without the marker is never run by the stock reader
   assert.equal(run({ bootCmd: "leftover junk" }).route, "standalone");
   const p = parseProbe(out({ preload: "LD_PRELOAD=/a.so:/b.so" }));
