@@ -20,11 +20,11 @@ export const RAVEN = {
   treeMode: "0771",
 } as const;
 
-/** N3 RAM-daemon runtime (raven-analog/raven ram_descriptor): RAVEN on the N3 is never installed
- *  into /vendor (its Enforcing policy forbids it and offers no permissive toggle). The flasher
- *  stages the receiver bins on /data and launches them under the root ADB shell; analog_view draws
- *  VIDEO0 itself. These stable defaults let `state` detect a running trial before a build (whose
- *  own `ram` descriptor is authoritative) has been chosen. */
+/** N3 RAM-daemon trial runtime (raven-analog/raven ram_descriptor): the trial stages the receiver
+ *  bins under /data/raven/ram and launches them under the root ADB shell; analog_view draws VIDEO0
+ *  itself. (The separate permanent N3 route keeps its tree in /data/raven/current and flat
+ *  /vendor/raven_* files; see n3-scripts.ts.) These stable defaults let `state` detect a running
+ *  trial before a build (whose own `ram` descriptor is authoritative) has been chosen. */
 export const RAVEN_N3 = {
   root: "/data/raven/ram",
   dataRoot: "/data/raven",
@@ -136,7 +136,9 @@ export type InstallMode =
 
 const NOT_SUPPORTED = " For now RAVEN supports fully stock goggles only: remove that mod " +
   "(or restore stock firmware), restart the goggles, then connect again.";
-const ours = (path: string) => path.startsWith(`${RAVEN.root}/`) || path.startsWith(`${RAVEN.data}/`);
+const ours = (path: string) =>
+  path.startsWith(`${RAVEN.root}/`) || path.startsWith(`${RAVEN.data}/`) ||
+  path.startsWith("/vendor/raven_") || path === "/vendor/n3_hide_gui.so";
 
 /** Signs of a mod that is neither RAVEN nor tinkerglass, or null. */
 function UNSUPPORTED(p: Probe): string | null {
@@ -146,7 +148,7 @@ function UNSUPPORTED(p: Probe): string | null {
   if (prog.length) return `Programs that are not part of the stock firmware are running (${prog.slice(0, 3).join(", ")}).${NOT_SUPPORTED}`;
   // tgd's own test (boot.c foreign_pending): the stock reader runs a block holding the marker
   const cmd = p.bootCmd.trim();
-  if (cmd.includes("upgrade_test") && !cmd.includes(`${RAVEN.root}/`) && !cmd.includes("dji.raven.boot"))
+  if (cmd.includes("upgrade_test") && !cmd.includes(`${RAVEN.root}/`) && !cmd.includes(`${RAVEN.data}/`) && !cmd.includes("dji.raven.boot"))
     return `A boot command that isn't RAVEN's is saved on the goggles (${cmd.slice(0, 120)}). It belongs to another mod or to a ` +
       "firmware update that hasn't finished: restart the goggles (a pending DJI update completes on the next boot), then connect again." +
       " If it stays, another mod saved it." + NOT_SUPPORTED;

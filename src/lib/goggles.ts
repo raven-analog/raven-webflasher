@@ -6,21 +6,32 @@
 //    (AGPL-3.0-or-later, Copyright Zuim and contributors), cut down to one mod: upload an extracted
 //    version to /data/raven/stage, `tgd commit` from the upload, start the session in the stock UI's
 //    domain, wait for tgd's health check, then finalize (or roll back) and arm boot start.
-//  - N3: no /vendor install is possible (Enforcing policy, no permissive toggle). RAVEN runs as a
-//    non-persistent RAM-daemon trial instead — stage the receiver bins on /data under the root ADB
-//    shell and launch analog_view, which loads the Sparrow2 hook, starts rk_analogd and draws
-//    VIDEO0 itself (the build's `ram` descriptor). DJI's GUI plane is hidden for the trial by a
-//    small LD_PRELOAD helper (n3-hide-gui.so), installed once as a flat /vendor file through the
-//    two-domain route (su remounts, dji_services writes) and launched via the log-export lane; see
-//    n3HideStockGui(). See installN3.
+//  - N3: SELinux stays Enforcing (no permissive toggle). Two routes:
+//      * RAM trial: stage the receiver bins on /data/raven/ram under the root ADB shell and launch
+//        analog_view, which loads the Sparrow2 hook, starts rk_analogd and draws VIDEO0 itself (the
+//        build's `ram` descriptor).
+//      * permanent install: full package under /data/raven/current, exec/lib payload as flat
+//        /vendor/raven_* files written through the two-domain route (su remounts /vendor,
+//        dji_services writes), and the stock upgrade_test saved command → ctl.loadrc
+//        /vendor/raven_boot.rc → init service + LD_PRELOAD bootstrap for boot start. Device
+//        scripts live in n3-scripts.ts; see installN3Persistent.
+//    DJI's GUI plane is hidden by a small LD_PRELOAD helper (n3-hide-gui.so), installed once as a
+//    flat /vendor file and launched via the log-export lane; the hidden UI process is kept alive
+//    because it owns the omc_keys (5D joystick) uinput device. See n3HideStockGui().
 import { compatible, identify, IDENTITY_QUERY, models, type Identity, type Route } from "./models.ts";
 import type { Bundle, RamDescriptor } from "./builds.ts";
 import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb, runN3ServiceCommand } from "./usb-enable.ts";
 import { remountVendor } from "./vendor.ts";
 import { PROBE, RAVEN, RAVEN_N3, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
-import { readPackage, type Package } from "./package.ts";
+import { readPackage, type Package, type PkgFile } from "./package.ts";
 import { isRootContext, observeSelinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
+import {
+  N3_PERM, n3ArmCacheScript, n3BootMainScript, n3BootRc, n3BootScript, n3CacheBootScript,
+  n3DisarmBootScript, n3FlatPath, n3HiddenUiDemoteScript, n3HiddenUiScript, n3InstallFlatScript,
+  n3RestoreUiScript, n3RunViewScript, n3StartScript, n3StopScript,
+} from "./n3-scripts.ts";
+export { n3HiddenUiScript, n3HiddenUiDemoteScript };
 
 export type Step = "check" | "prepare" | "upload" | "commit" | "start" | "health" | "finish";
 
@@ -91,8 +102,11 @@ const START_GRACE_MS = 5000;
 // The N3 RAM daemon has to load the Sparrow2 hook on-device and bring the stream up before the
 // receiver reports usb=1 / demod=quadversity; don't give up before this.
 const N3_START_GRACE_MS = 30_000;
+// The N3 cold-boot Sparrow2 hook load and a retry after a failed first tune can take a few minutes.
+const N3_PERM_HEALTH_TIMEOUT_MS = 360_000;
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 const healthy = (s: TgdStatus | null) => !!s?.session?.running && /healthy=1/.test(s.session.info ?? "");
 
 function notHealthy(before: TgdStatus | null, after: TgdStatus | null): string {
@@ -247,9 +261,12 @@ export class RealGoggles implements Goggles {
       `[ -x ${shq(entry)} ] && TG_UI_FONTS=${shq(`${ram.root}/${ram.fonts}`)} ${shq(entry)} stop >/dev/null 2>&1; ` +
       `pkill -x ${RAVEN_N3.process} 2>/dev/null; pkill -x rk_analogd 2>/dev/null; true`).catch(() => {});
     for (let i = 0; i < 10 && (await this.n3Alive()); i++) await wait(300);
-    // The trial stops the stock UI while it owns VIDEO0. If analog_view was killed instead of
-    // stopped, nothing restarted it: bring the goggles back to a usable stock UI.
+    // The trial hides the stock UI and keeps that process running outside init so the 5D
+    // joystick device stays available. Stop the hidden instance before bringing the stock init
+    // service back; two dji_glasses processes would fight over the GUI plane.
     await this.need().sh(
+      `if [ "$(getprop init.svc.dji_glasses)" != running ] && pidof dji_glasses >/dev/null 2>&1; then ` +
+      `pkill -9 -x dji_glasses 2>/dev/null; sleep 0.3; fi; ` +
       `[ "$(getprop init.svc.dji_glasses)" = running ] || ` +
       `{ setprop dji.glasses_service 1; setprop ctl.start dji_glasses; }`).catch(() => {});
     log("stopped the running RAM trial");
@@ -287,6 +304,299 @@ export class RealGoggles implements Goggles {
     return false;
   }
 
+  // ---- N3 permanent install: flat /vendor payload + /data/raven tree + boot scripts ------------
+  // The device scripts and paths live in n3-scripts.ts. Everything that must write /vendor or
+  // run/kill processes in u:r:dji_services:s0 goes over the N3 service lane (usb-enable.ts);
+  // file staging and status reads use the root ADB shell.
+
+  /** Run one command in u:r:dji_services:s0 over the N3 log-export service lane. */
+  private async n3Service(command: string, opts: { allowNoAnswer?: boolean } = {}) {
+    const usb = this.need().usb;
+    if (!usb) throw new Error("the N3 two-domain route needs the connected USB device");
+    const r = await runN3ServiceCommand(usb, command);
+    if (r.error && !(opts.allowNoAnswer && /did not answer/i.test(r.error))) throw new Error(`service lane: ${r.error}`);
+    return r;
+  }
+
+  /** "<sha256>:<size>" of a device file, or "" when missing (same check as the hide helper). */
+  private async n3FileHash(path: string): Promise<string> {
+    const out = (await this.need().sh(`(sha256sum ${shq(path)} 2>/dev/null || true); wc -c < ${shq(path)} 2>/dev/null || true`)).out.trim().split(/\s+/);
+    if (out.length >= 3 && out[0].length === 64) return `${out[0]}:${out[out.length - 1]}`;
+    return out[out.length - 1] || "";
+  }
+
+  /** The installed persistent version, read from /data/raven/current/index. */
+  private async n3PermInfo(): Promise<{ installed: boolean; version?: string; id?: string; dir?: string }> {
+    const r = await this.need().sh(`if [ -f ${shq(N3_PERM.index)} ]; then echo perm; sed -n '2,3p' ${shq(N3_PERM.index)}; fi`);
+    const lines = r.out.replaceAll("\r", "").split("\n").map((l) => l.trim());
+    if (!lines.includes("perm")) return { installed: false };
+    const version = lines.find((l) => l.startsWith("version "))?.slice(8).trim() || undefined;
+    const id = lines.find((l) => l.startsWith("id "))?.slice(3).trim() || undefined;
+    return { installed: true, version, id, dir: version && id ? `v${version}-${id}` : undefined };
+  }
+
+  private async n3BootArmed(): Promise<boolean> {
+    return (await this.need().sh(`[ -f ${shq(N3_PERM.bootHook)} ] && echo armed`)).out.includes("armed");
+  }
+
+  private async n3ReadText(path: string): Promise<string> {
+    return (await this.need().sh(`cat ${shq(path)} 2>/dev/null`)).out;
+  }
+
+  private async n3WaitFile(path: string, timeoutMs: number): Promise<string> {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      const out = (await this.need().sh(`if [ -f ${shq(path)} ]; then echo __yes; cat ${shq(path)} 2>/dev/null; fi`)).out;
+      if (out.includes("__yes")) {
+        const body = out.slice(out.indexOf("__yes") + 5).trim();
+        return body || "present";
+      }
+      await wait(250);
+    }
+    return "";
+  }
+
+  /** Remount /vendor read-write from su:s0, run fn (dji_services writes over the service lane),
+   *  and always remount read-only afterwards. */
+  private async n3VendorRw<T>(log: (s: string) => void, fn: () => Promise<T>): Promise<T> {
+    const rw = await remountVendor((cmd) => this.need().sh(cmd), "rw");
+    if (!rw.ok) throw new Error(`could not remount /vendor read-write (observed ${rw.observed})`);
+    try {
+      return await fn();
+    } finally {
+      const ro = await remountVendor((cmd) => this.need().sh(cmd), "ro");
+      if (!ro.ok) log(`warning: /vendor is not read-only now (observed ${ro.observed})`);
+    }
+  }
+
+  /** Install/verify the flat GUI-hide helper in /vendor and push the hidden-UI scripts. */
+  private async n3EnsureHideHelper(log: (s: string) => void): Promise<void> {
+    const dev = this.need();
+    const res = await fetch("/n3-hide-gui.so");
+    if (!res.ok) throw new Error(`could not load n3-hide-gui.so (HTTP ${res.status})`);
+    const data = new Uint8Array(await res.arrayBuffer());
+    let want = String(data.length);
+    if (globalThis.crypto?.subtle) {
+      const d = await crypto.subtle.digest("SHA-256", data);
+      want = [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("") + ":" + data.length;
+    }
+    if (!want || want.endsWith(":0")) throw new Error("the N3 GUI hide helper is empty");
+    const have = await this.n3FileHash(N3_PERM.hideSo);
+    if (have !== want) {
+      log("installing the N3 GUI hide helper (small flat file in /vendor, two-domain)…");
+      await dev.push("/data/dji/.raven_n3_hide_gui_stage", data, 0o644);
+      await this.n3VendorRw(log, async () => {
+        await this.n3Service(`cp /data/dji/.raven_n3_hide_gui_stage ${N3_PERM.hideSo} && sync && chmod 755 ${N3_PERM.hideSo} && sync`);
+        if ((await this.n3FileHash(N3_PERM.hideSo)) !== want) throw new Error("the GUI hide helper did not verify in /vendor (hash/size mismatch)");
+        await dev.sh("rm -f /data/dji/.raven_n3_hide_gui_stage");
+      });
+      log("GUI hide helper installed");
+    }
+    await dev.sh("mkdir -p /data/dji");
+    await dev.push(N3_PERM.hiddenScript, new TextEncoder().encode(n3HiddenUiScript()), 0o755);
+    await dev.push(N3_PERM.hiddenDemote, new TextEncoder().encode(n3HiddenUiDemoteScript()), 0o755);
+    await dev.sh(`chmod 755 ${shq(N3_PERM.hiddenScript)} ${shq(N3_PERM.hiddenDemote)}`);
+  }
+
+  /** Install/verify the fixed flat boot rc and LD_PRELOAD bootstrap in /vendor. The rc is loaded
+   *  by init via ctl.loadrc; the bootstrap hands /system/bin/dji_glasses over to boot_main.sh in
+   *  dji_services. */
+  private async n3EnsureBootAssets(log: (s: string) => void): Promise<void> {
+    const dev = this.need();
+    const res = await fetch("/raven-bootstrap.so");
+    if (!res.ok) throw new Error(`could not load raven-bootstrap.so (HTTP ${res.status})`);
+    const so = new Uint8Array(await res.arrayBuffer());
+    const rc = new TextEncoder().encode(n3BootRc());
+    const hash = async (data: Uint8Array) => {
+      let h = String(data.length);
+      if (globalThis.crypto?.subtle) {
+        const d = await crypto.subtle.digest("SHA-256", data as BufferSource);
+        h = [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("") + ":" + data.length;
+      }
+      return h;
+    };
+    const soWant = await hash(so), rcWant = await hash(rc);
+    if (!soWant || soWant.endsWith(":0")) throw new Error("the N3 boot bootstrap is empty");
+    const needSo = (await this.n3FileHash(N3_PERM.bootstrapSo)) !== soWant;
+    const needRc = (await this.n3FileHash(N3_PERM.bootRc)) !== rcWant;
+    if (!needSo && !needRc) return;
+    log("installing the N3 boot rc and bootstrap (flat /vendor files, two-domain)…");
+    if (needSo) await dev.push("/data/dji/.raven_bootstrap_stage", so, 0o644);
+    if (needRc) await dev.push("/data/dji/.raven_boot_rc_stage", rc, 0o644);
+    await this.n3VendorRw(log, async () => {
+      if (needSo) {
+        await this.n3Service(`cp /data/dji/.raven_bootstrap_stage ${N3_PERM.bootstrapSo}.tmp && sync && chmod 644 ${N3_PERM.bootstrapSo}.tmp && mv ${N3_PERM.bootstrapSo}.tmp ${N3_PERM.bootstrapSo} && sync`);
+        if ((await this.n3FileHash(N3_PERM.bootstrapSo)) !== soWant) throw new Error("the N3 boot bootstrap did not verify in /vendor (hash/size mismatch)");
+        await dev.sh("rm -f /data/dji/.raven_bootstrap_stage");
+      }
+      if (needRc) {
+        await this.n3Service(`cp /data/dji/.raven_boot_rc_stage ${N3_PERM.bootRc}.tmp && sync && chmod 644 ${N3_PERM.bootRc}.tmp && mv ${N3_PERM.bootRc}.tmp ${N3_PERM.bootRc} && sync`);
+        if ((await this.n3FileHash(N3_PERM.bootRc)) !== rcWant) throw new Error("the N3 boot rc did not verify in /vendor (hash/size mismatch)");
+        await dev.sh("rm -f /data/dji/.raven_boot_rc_stage");
+      }
+    });
+    log("boot rc and bootstrap installed");
+  }
+
+  /** Launch the hidden stock UI now and wait until it hid the GUI plane. */
+  private async n3ShowHiddenUi(log: (s: string) => void): Promise<void> {
+    const dev = this.need();
+    log("hiding DJI's GUI plane…");
+    await dev.sh(`rm -rf ${shq(N3_PERM.hiddenLock)}; rm -f ${shq(N3_PERM.hideLog)}`);
+    let laneError: unknown;
+    try { await this.n3Service(`setsid sh ${N3_PERM.hiddenScript} >/dev/null 2>&1 &`, { allowNoAnswer: true }); }
+    catch (e) { laneError = e; }
+    let hidden = false, done = false, out = "";
+    for (let i = 0; i < 400; i++) {
+      await wait(250);
+      out = await this.n3ReadText(N3_PERM.hideLog);
+      if (/^hide plane/m.test(out)) hidden = true;
+      if (/^done\s*$/m.test(out)) { done = true; break; }
+    }
+    if (!hidden) {
+      if (laneError) log(`service lane: ${laneError instanceof Error ? laneError.message : laneError}`);
+      throw new Error(`the stock GUI was not hidden (${out.trim().slice(-120) || "no hide log"})`);
+    }
+    if (!done) log("warning: the GUI hide launcher did not report done in time");
+    log("stock GUI hidden");
+  }
+
+  /** Push every generated device script (boot/start/stop/hide/flat-install). */
+  private async n3PushScripts(): Promise<void> {
+    const dev = this.need();
+    await dev.sh("mkdir -p /data/dji /data/raven/log /data/raven/run /data/raven/state");
+    const scripts: [string, string][] = [
+      [N3_PERM.bootScript, n3BootScript()],
+      [N3_PERM.bootMain, n3BootMainScript()],
+      [N3_PERM.cacheBoot, n3CacheBootScript()],
+      [N3_PERM.startScript, n3StartScript()],
+      [N3_PERM.stopScript, n3StopScript()],
+      [N3_PERM.armScript, n3ArmCacheScript()],
+      [N3_PERM.disarmScript, n3DisarmBootScript()],
+      [N3_PERM.runView, n3RunViewScript()],
+      [N3_PERM.restoreUi, n3RestoreUiScript()],
+      [N3_PERM.installFlat, n3InstallFlatScript()],
+      [N3_PERM.hiddenScript, n3HiddenUiScript()],
+      [N3_PERM.hiddenDemote, n3HiddenUiDemoteScript()],
+    ];
+    for (const [path, text] of scripts) await dev.push(path, new TextEncoder().encode(text), 0o755);
+    await dev.sh(`chmod 755 ${scripts.map(([path]) => shq(path)).join(" ")}`);
+  }
+
+  /** Arm/disarm the N3 boot start. Arming plants our upgrade_test saved command (ctl.loadrc +
+   *  raven_boot init service), leaving a foreign command untouched, then creates boot_hook. */
+  private async n3ArmBoot(on: boolean, log: (s: string) => void = () => {}): Promise<void> {
+    const dev = this.need();
+    if (on) {
+      const armLog = `${N3_PERM.log}/arm_cache.log`;
+      await dev.sh(`rm -f ${shq(armLog)}`);
+      let laneError: unknown;
+      try { await this.n3Service(`sh ${N3_PERM.armScript}`, { allowNoAnswer: true }); }
+      catch (e) { laneError = e; }
+      const out = await this.n3WaitFile(armLog, 5000);
+      if (!/armed trigger/.test(out)) {
+        if (/refusing to overwrite foreign trigger/.test(out))
+          throw new Error("a foreign /cache/upgrade_test boot command is pending; left it untouched, boot start not armed");
+        throw laneError ?? new Error("the N3 boot trigger was not armed");
+      }
+      await dev.sh(`mkdir -p ${shq(N3_PERM.state)} && : > ${shq(N3_PERM.bootHook)}`);
+      log("start at power-on: on");
+    } else {
+      const disarmLog = `${N3_PERM.log}/disarm.log`;
+      await dev.sh(`rm -f ${shq(disarmLog)}`);
+      let laneError: unknown;
+      try { await this.n3Service(`sh ${N3_PERM.disarmScript}`, { allowNoAnswer: true }); }
+      catch (e) { laneError = e; }
+      const out = await this.n3WaitFile(disarmLog, 5000);
+      if (!/disarmed/.test(out)) throw laneError ?? new Error("the N3 boot trigger was not disarmed");
+      await dev.sh(`rm -f ${shq(N3_PERM.bootHook)} ${shq(N3_PERM.bootDone)}`);
+      log("start at power-on: off");
+    }
+  }
+
+  /** Stop a running persistent session and restore the stock UI/digital receiver. */
+  private async n3PermStop(log: (s: string) => void = () => {}): Promise<void> {
+    const dev = this.need();
+    if (!(await dev.sh(`[ -f ${shq(N3_PERM.stopScript)} ] && echo yes`)).out.includes("yes")) return;
+    const donePath = `${N3_PERM.log}/stop.done`;
+    await dev.sh(`rm -f ${shq(donePath)}`);
+    let laneError: unknown;
+    try { await this.n3Service(`setsid sh ${N3_PERM.stopScript} </dev/null >/dev/null 2>&1 &`, { allowNoAnswer: true }); }
+    catch (e) { laneError = e; }
+    const done = await this.n3WaitFile(donePath, 60_000);
+    if (!done) throw laneError ?? new Error("the N3 session did not stop in time");
+    log("stopped the running RAVEN session");
+  }
+
+  /** Run the device-side flat /vendor copy script from srcRoot, optionally verify each file. */
+  private async n3RunInstallFlat(srcRoot: string, expect: PkgFile[] | null): Promise<void> {
+    const dev = this.need();
+    const donePath = `${N3_PERM.log}/install_flat.done`;
+    await dev.sh(`rm -f ${shq(donePath)}`);
+    let laneError: unknown;
+    try {
+      await this.n3Service(`setsid sh ${N3_PERM.installFlat} ${shq(srcRoot)} </dev/null >/dev/null 2>&1 &`, { allowNoAnswer: true });
+    } catch (e) { laneError = e; }
+    const done = await this.n3WaitFile(donePath, 120_000);
+    const text = await this.n3ReadText(`${N3_PERM.log}/install_flat.log`);
+    if (!done) throw laneError ?? new Error(`writing flat vendor files timed out${text ? `: ${text.trim().slice(-200)}` : ""}`);
+    if (done !== "0") throw new Error(`writing flat vendor files failed: ${text.trim().slice(-240)}`);
+    if (expect) {
+      for (const f of expect) {
+        const flat = n3FlatPath(f.path);
+        const have = await this.n3FileHash(flat);
+        if (have !== `${f.sha256}:${f.size}`) throw new Error(`flat vendor file did not verify: ${flat}`);
+      }
+    }
+  }
+
+  /** Roll back to the previous version tree + flat /vendor files. */
+  private async n3RestorePrev(prevArmed: boolean, log: (s: string) => void): Promise<void> {
+    const dev = this.need();
+    await this.n3PermStop(log).catch(() => {});
+    const failed = `${N3_PERM.root}.failed`;
+    await dev.sh(`rm -rf ${shq(failed)}; [ -d ${shq(N3_PERM.root)} ] && mv ${shq(N3_PERM.root)} ${shq(failed)}; mv ${shq(N3_PERM.rootPrev)} ${shq(N3_PERM.root)}; sync`);
+    if (!(await this.n3PermInfo()).installed) throw new Error("the previous version is missing");
+    await this.n3VendorRw(log, async () => { await this.n3RunInstallFlat(N3_PERM.root, null); });
+    await dev.sh(`rm -rf ${shq(failed)}`);
+    if (prevArmed) {
+      try { await this.n3ArmBoot(true, log); }
+      catch (e) { log(`previous boot start could not be re-armed: ${e instanceof Error ? e.message : e}`); }
+    }
+  }
+
+  /** Wait until the persistent viewer is presenting with the receiver locked on analog. */
+  private async n3WaitPermUp(log: (s: string) => void): Promise<boolean> {
+    const dev = this.need();
+    const t0 = Date.now();
+    let told = false, lastView = "", lastBoot = "";
+    while (Date.now() - t0 < N3_PERM_HEALTH_TIMEOUT_MS) {
+      await wait(1000);
+      const vs = await this.n3ReadText(N3_PERM.viewStatus);
+      const bs = (await this.n3ReadText(N3_PERM.bootStatus)).trim();
+      const kv = await this.n3StatusKV(N3_PERM.ipc);
+      const state = vs.match(/^state=(.*)$/m)?.[1]?.trim() ?? "";
+      const msg = vs.match(/^msg=(.*)$/m)?.[1]?.trim() ?? "";
+      if (bs && bs !== lastBoot) {
+        lastBoot = bs;
+        if (/^state=failed/m.test(bs)) { log(`boot: ${bs}`); return false; }
+      }
+      if (state === "error" && msg && msg !== lastView) { lastView = msg; log(`analog_view: ${msg}`); }
+      if (!told && Object.keys(kv).length) {
+        told = true;
+        log(`receiver: demod=${kv.demod ?? "?"} usb=${kv.usb ?? "?"} cfg=${kv.cfg ?? "?"} stream=${kv.stream ?? "?"}`);
+      }
+      if (kv.demod === "unavailable") { log("the CP Fusion hook was rejected (demod=unavailable)"); return false; }
+      if (kv.usb === "1" && kv.demod === "quadversity" && kv.mode === "analog" && kv.tune_error === "0" &&
+          /^(presenting|viewing)$/.test(state)) {
+        log(`receiver up: freq=${kv.freq_mhz ?? "?"} MHz signal_db=${kv.signal_db ?? "?"} link=${kv.link ?? "?"} st_video0=${kv.st_video0 ?? "0"} fps`);
+        return true;
+      }
+    }
+    log("analog_view did not tune in time");
+    return false;
+  }
+
   async state(): Promise<GogState> {
     const dev = this.need();
     const response = await dev.sh(IDENTITY_QUERY);
@@ -294,8 +604,8 @@ export class RealGoggles implements Goggles {
     if ((id.model !== "G3" && id.model !== "N3") || !id.firmwareOk) return detectionOnly(id);
     const { firmwareOk } = id;
     // The G3 is made permissive while its state is prepared. Connecting to an N3 stays read-only:
-    // readiness is only a root ADB shell (u:r:su:s0). RAVEN never installs into /vendor on the N3,
-    // so there is no SELinux toggle and no service lane to prepare.
+    // readiness is only a root ADB shell (u:r:su:s0). The N3 stays Enforcing; its permanent
+    // install uses flat /vendor/raven_* files written over the service lane.
     let permissive = false, ready: boolean, readyReason: string | undefined;
     if (id.model === "N3") {
       this.lastSelinux = await observeSelinux((cmd) => dev.sh(cmd));
@@ -313,11 +623,26 @@ export class RealGoggles implements Goggles {
     let raven: string | null, ram: boolean, running: boolean, dir: string | null;
     let bootStart = false, lastBoot: string | null = null, lastCrash: string | null = null;
     if (id.model === "N3") {
-      // RAVEN on the N3 is RAM only: a running analog_view, never a /vendor install.
-      running = ready && (await this.n3Alive());
-      ram = running;
-      dir = running ? RAVEN_N3.root : null;
-      raven = running ? ((await dev.sh(`cat ${RAVEN_N3.version} 2>/dev/null`)).out.trim() || "?") : null;
+      // A RAM trial runs under the su:s0 ADB shell; a permanent install runs from flat /vendor
+      // files under dji_services:s0 and is detected from /data/raven/current/index.
+      const ramRunning = ready && (await this.n3Alive());
+      if (ramRunning) {
+        running = true; ram = true; dir = RAVEN_N3.root;
+        raven = (await dev.sh(`cat ${RAVEN_N3.version} 2>/dev/null`)).out.trim() || "?";
+      } else {
+        running = false; ram = false; dir = null; raven = null;
+        if (ready) {
+          const perm = await this.n3PermInfo();
+          if (perm.installed) {
+            const vs = await this.n3ReadText(N3_PERM.viewStatus);
+            const state = vs.match(/^state=(.*)$/m)?.[1]?.trim() ?? "";
+            running = /^(presenting|viewing)$/.test(state);
+            dir = perm.dir ?? null;
+            raven = perm.version ?? "?";
+            bootStart = await this.n3BootArmed();
+          }
+        }
+      }
     } else {
       const s = probe.raven.status;
       const installed = !!s?.installed;
@@ -333,8 +658,9 @@ export class RealGoggles implements Goggles {
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
         : probe.natartos.present ? "natartos" : null,
       raven,
-      // N3 boot start is unavailable (RAM-daemon trial only); only the G3 installs to /vendor.
-      dir, ram, bootStart, bootStartPossible: firmwareOk && id.model === "G3",
+      // Both models can start at power-on now; on the N3 this uses the upgrade_test saved
+      // command, /vendor/raven_boot.rc and the LD_PRELOAD bootstrap in the permanent install.
+      dir, ram, bootStart, bootStartPossible: firmwareOk,
       running, lastBoot, lastCrash,
     };
   }
@@ -414,17 +740,28 @@ export class RealGoggles implements Goggles {
   // Sparrow2 hook on-device, starts rk_analogd next to it and draws VIDEO0 itself. Nothing is
   // written to /vendor and SELinux is never toggled; the target is always RAM here.
   private async installN3(bundle: Bundle, o: RunOpts): Promise<RunResult> {
+    return o.target === "ram" ? this.installN3Ram(bundle, o) : this.installN3Persistent(bundle, o);
+  }
+
+  private async installN3Ram(bundle: Bundle, o: RunOpts): Promise<RunResult> {
     const { log } = o;
     const dev = this.need();
     const ram = bundle.build.ram;
     if (!ram) throw new Error(
       "This build has no N3 RAM-daemon descriptor. Rebuild RAVEN from the n3_0900 profile (raven-analog/raven).");
+    if (ram.root.replace(/\/+$/, "") === N3_PERM.root)
+      throw new Error("This build's N3 RAM descriptor points at the persistent install tree. Rebuild it from the current n3_0900 profile.");
 
     o.step("prepare");
     const pkg = await this.package(bundle);
     log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
     const staged = pkg.files.filter((f) => ram.push.some((p) => f.path === p.replace(/\/$/, "") || f.path.startsWith(p)));
     if (!staged.length) throw new Error("the package has no files to stage for the N3 RAM route");
+    // End any running persistent session (it hides the stock UI in dji_services) before the
+    // su:s0 RAM trial uses the same run dir and display.
+    if (dev.usb && (await this.n3PermInfo()).installed) {
+      await this.n3PermStop(log).catch((e) => log(`could not stop the installed session: ${e instanceof Error ? e.message : e}`));
+    }
     await this.n3Stop(ram, log);   // end any earlier trial (restores stock digital first)
     // The stock agent needs its receiver up before the hook load resets it: a trial started right
     // after the UI came back fails the first SET_BW (the hook is up, the RF is not). Let it settle.
@@ -470,22 +807,42 @@ export class RealGoggles implements Goggles {
       `cd ${shq(ram.root)} && TG_UI_FONTS=${shq(fonts)} setsid sh -c ` +
       `'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec "$0" "$@"' ` +
       `${shq(entry)} ${args} </dev/null >${shq(`${ram.root}/view.log`)} 2>&1 &`;
-    let launch = await dev.sh(launchCmd, 8000);
-    if (launch.code !== 0) {
-      log(`launch failed (${launch.out.trim().slice(-120)}); trying again…`);
-      launch = await dev.sh(launchCmd, 8000);
+    const verifyDelays = [200, 300, 500, 750, 1000, 1000];
+    let started = false, launchError = "";
+    for (let attempt = 0; attempt < 3 && !started; attempt++) {
+      // Do not start a second viewer when the previous launch is already alive (or still
+      // starting): an empty pidof sample can be an ADB/USB transient right after the upload.
+      const existing = (await dev.sh(`pidof ${RAVEN_N3.process} 2>/dev/null || true`)).out.trim();
+      if (existing) { started = true; break; }
+      if (attempt) log("analog_view did not start; launching again…");
+      const launch = await dev.sh(launchCmd, 8000).catch((e): { out: string; code: number } =>
+        ({ out: e instanceof Error ? e.message : String(e), code: -1 }));
+      if (launch.code !== 0) {
+        launchError = launch.out.trim().slice(-120) || `exit ${launch.code}`;
+        log(`launch failed (${launchError})${attempt < 2 ? "; trying again…" : ""}`);
+        if (attempt < 2) await wait(300);
+        continue;
+      }
+      launchError = "";
+      // The detached launch can return before the viewer's process is visible; confirm from fresh
+      // shells over a short window instead of relaunching on a single empty pidof.
+      let queried = false, checkError = "";
+      for (const ms of verifyDelays) {
+        await wait(ms);
+        try {
+          const r = await dev.sh(`pidof ${RAVEN_N3.process} 2>/dev/null || true`);
+          if (r.code === 0) {
+            queried = true;
+            if (r.out.trim()) { started = true; break; }
+          } else checkError = r.out.trim() || `shell exit ${r.code}`;
+        } catch (e) { checkError = e instanceof Error ? e.message : String(e); }
+      }
+      if (!started && !queried) throw new Error(`could not verify analog_view: ${checkError || "ADB shell failed"}`);
     }
-    if (launch.code !== 0) throw new Error(`could not launch analog_view: ${launch.out.trim().slice(-200)}`);
-    // The detached launch occasionally returns before the viewer exists (the background job is
-    // lost when the shell session closes). Verify it is running and launch again if not.
-    for (let attempt = 0; ; attempt++) {
-      await wait(600);
-      const pid = (await dev.sh("pidof analog_view 2>/dev/null || true")).out.trim();
-      if (pid) break;
-      if (attempt >= 2) throw new Error("could not launch analog_view: it is not running");
-      log("analog_view did not start; launching again…");
-      launch = await dev.sh(launchCmd, 8000);
-      if (launch.code !== 0) throw new Error(`could not launch analog_view: ${launch.out.trim().slice(-200)}`);
+    if (!started) {
+      throw new Error(launchError
+        ? `could not launch analog_view: ${launchError}`
+        : "could not launch analog_view: it is not running");
     }
 
     o.step("health");
@@ -505,84 +862,122 @@ export class RealGoggles implements Goggles {
    *  frame stays even after the UI stops, and only the UI process's own display handle may change
    *  that plane's blending. So launch the stock UI once through the dji_services lane with a small
    *  LD_PRELOAD helper (n3-hide-gui.so) that sets the GUI plane's blending alpha to 0 as soon as it
-   *  pushes its first frame, then stop it again. The hidden state persists for the trial. The helper
-   *  and the launcher script are installed once (flat /vendor file via the two-domain route). */
+   *  pushes its first frame. Keep the hidden process running (outside init): besides proving the
+   *  display handle, it owns the omc_keys uinput device for the 5D joystick, which the RAVEN menu
+   *  reads. The helper and the launcher script are installed once (flat /vendor file via the
+   *  two-domain route). n3Stop stops this hidden process before restoring the stock init service. */
   private async n3HideStockGui(log: (s: string) => void): Promise<void> {
+    await this.n3EnsureHideHelper(log);
+    await this.n3ShowHiddenUi(log);
+  }
+
+  /** Permanent N3 install: full package tree under /data/raven/current, exec/lib files flat in
+   *  /vendor/raven_*, and the upgrade_test → ctl.loadrc → raven_boot bootstrap chain. SELinux
+   *  stays Enforcing. */
+  private async installN3Persistent(bundle: Bundle, o: RunOpts): Promise<RunResult> {
+    const { log } = o;
     const dev = this.need();
-    const usb = dev.usb;
-    if (!usb) throw new Error("the N3 GUI hide needs the USB device");
-    const res = await fetch("/n3-hide-gui.so");
-    if (!res.ok) throw new Error(`could not load n3-hide-gui.so (HTTP ${res.status})`);
-    const data = new Uint8Array(await res.arrayBuffer());
-    let want = String(data.length);
-    if (globalThis.crypto?.subtle) {
-      const d = await crypto.subtle.digest("SHA-256", data);
-      want = [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("") + ":" + data.length;
+    o.step("prepare");
+    const pkg = await this.package(bundle);
+    log(`package ${pkg.dir}: ${pkg.files.length} files checked`);
+    const flatFiles = pkg.files.filter((f) => f.label === "exec" || f.label === "lib");
+    if (!flatFiles.length || !pkg.files.some((f) => f.path === "mods/twotoz_analog/bin/analog_view" && f.label === "exec"))
+      throw new Error("the package has no N3 flat /vendor payload (rebuild from the n3_0900 profile)");
+    const prev = await this.n3PermInfo();
+    const prevArmed = prev.installed ? await this.n3BootArmed() : false;
+    if (prev.installed) await this.n3PermStop(log);
+    await this.n3Stop(this.ramPaths(bundle), log);
+
+    o.step("upload");
+    log(`staging ${pkg.files.length} files to ${N3_PERM.rootNew}…`);
+    const newRoot = N3_PERM.rootNew;
+    const subdirs = new Set<string>();
+    for (const f of pkg.files) subdirs.add(`${newRoot}/${f.path}`.replace(/\/[^/]+$/, ""));
+    const baseDirs = [
+      N3_PERM.dataRoot, N3_PERM.state, N3_PERM.log, N3_PERM.run, N3_PERM.ipc, N3_PERM.view,
+      `${N3_PERM.run}/display`, `${N3_PERM.dataRoot}/config`, `${N3_PERM.dataRoot}/data`,
+      `${N3_PERM.dataRoot}/data/twotoz_analog`,
+    ];
+    const prep = await dev.sh(
+      `umask 022; mkdir -p ${baseDirs.map(shq).join(" ")}; ` +
+      `chmod 771 ${shq(N3_PERM.log)} ${shq(N3_PERM.run)} ${shq(`${N3_PERM.dataRoot}/config`)} ${shq(`${N3_PERM.dataRoot}/data`)} 2>/dev/null; ` +
+      `rm -rf ${shq(newRoot)}; mkdir -m 0755 ${shq(newRoot)}; mkdir -p ${[...subdirs].map(shq).join(" ")}`);
+    if (prep.code !== 0) throw new Error(`cannot prepare ${newRoot}: ${prep.out.trim().slice(-200)}`);
+    const total = pkg.files.reduce((n, f) => n + f.size, 0) + pkg.index.length;
+    let done = 0;
+    for (const f of pkg.files) {
+      await dev.push(`${newRoot}/${f.path}`, f.data, f.mode);
+      done += f.size;
+      o.progress(done, total);
     }
-    const deviceHash = async (path: string) => {
-      const out = (await dev.sh(`(sha256sum ${shq(path)} 2>/dev/null || true); wc -c < ${shq(path)} 2>/dev/null || true`)).out.trim().split(/\s+/);
-      // sha256sum gives "<hash> <path>"; the wc line is just "<size>"
-      if (out.length >= 3 && out[0].length === 64) return `${out[0]}:${out[out.length - 1]}`;
-      return out[out.length - 1] || "";
-    };
-    if (!want || want.endsWith(":0")) throw new Error("the N3 GUI hide helper is empty");
-    const have = await deviceHash("/vendor/n3_hide_gui.so");
-    if (have !== want) {
-      log("installing the N3 GUI hide helper (small flat file in /vendor, two-domain)…");
-      await dev.push("/data/dji/.raven_n3_hide_gui_stage", data, 0o644);
-      const rw = await remountVendor((cmd) => dev.sh(cmd), "rw");
-      if (!rw.ok) throw new Error(`could not remount /vendor read-write (observed ${rw.observed})`);
+    await dev.push(`${newRoot}/index`, new TextEncoder().encode(pkg.index), 0o644);
+    done += pkg.index.length;
+    o.progress(done, total);
+    await this.n3PushScripts();
+    // Clear any old/legacy Raven trigger before replacing files; a foreign trigger is preserved
+    // and will make the later arm step refuse instead of overwriting it.
+    await this.n3ArmBoot(false, log);
+    const buildId = (await dev.sh("getprop ro.build.display.id")).out.trim();
+    if (buildId) await dev.push(N3_PERM.build, new TextEncoder().encode(buildId + "\n"), 0o644);
+    await dev.push(N3_PERM.version, new TextEncoder().encode(pkg.dir + "\n"), 0o644);
+    await dev.sh(
+      `rm -f ${[N3_PERM.disabled, N3_PERM.bootHook, N3_PERM.bootDone, N3_PERM.bootStatus, N3_PERM.viewExit,
+        `${N3_PERM.log}/install_flat.done`, `${N3_PERM.log}/stop.done`].map(shq).join(" ")}; ` +
+      `rm -f /blackbox/system/sys_perf/*/ktop.log.777770* /blackbox/system/sys_perf/*/ktop.log.999990*; ` +
+      `rm -rf ${shq(N3_PERM.bootLock)}`);
+
+    o.step("commit");
+    log("installing (flat /vendor payload, /vendor read-only afterwards)…");
+    await this.n3EnsureHideHelper(log);
+    await this.n3EnsureBootAssets(log);
+    await this.n3VendorRw(log, async () => {
       try {
-        const r = await runN3ServiceCommand(usb,
-          "cp /data/dji/.raven_n3_hide_gui_stage /vendor/n3_hide_gui.so && sync && chmod 755 /vendor/n3_hide_gui.so && sync");
-        if (r.error) throw new Error(`service lane: ${r.error}`);
-        if ((await deviceHash("/vendor/n3_hide_gui.so")) !== want) throw new Error("the GUI hide helper did not verify in /vendor (hash/size mismatch)");
-        await dev.sh("rm -f /data/dji/.raven_n3_hide_gui_stage");
-      } finally {
-        const ro = await remountVendor((cmd) => dev.sh(cmd), "ro");
-        if (!ro.ok) log(`warning: /vendor is not read-only now (observed ${ro.observed})`);
+        await this.n3RunInstallFlat(newRoot, flatFiles);
+        const swap = await dev.sh(
+          `rm -rf ${shq(N3_PERM.rootPrev)}; ` +
+          `[ -d ${shq(N3_PERM.root)} ] && mv ${shq(N3_PERM.root)} ${shq(N3_PERM.rootPrev)}; ` +
+          `mv ${shq(newRoot)} ${shq(N3_PERM.root)}; sync`);
+        if (swap.code !== 0) throw new Error(`could not swap in the new version tree: ${swap.out.trim().slice(-160)}`);
+      } catch (e) {
+        // Restore the previous flat payload when an update failed during the vendor write/swap;
+        // a fresh install removes any partially written flat files.
+        if (prev.installed) {
+          await dev.sh(`[ -d ${shq(N3_PERM.root)} ] || mv ${shq(N3_PERM.rootPrev)} ${shq(N3_PERM.root)}`).catch(() => {});
+          try { await this.n3RunInstallFlat(N3_PERM.root, null); } catch { /* best effort */ }
+        } else {
+          try { await this.n3Service("rm -f /vendor/raven_*"); } catch { /* best effort */ }
+        }
+        await dev.sh(`rm -rf ${shq(newRoot)}`).catch(() => {});
+        throw e;
       }
-      log("GUI hide helper installed");
+    });
+    await dev.sh(`rm -f ${[N3_PERM.disabled, N3_PERM.bootDone, N3_PERM.bootStatus, N3_PERM.viewExit].map(shq).join(" ")}`);
+
+    o.step("start");
+    log("starting analog_view…");
+    await this.n3Service(`sh ${N3_PERM.startScript}`);
+
+    o.step("health");
+    if (await this.n3WaitPermUp(log)) {
+      o.step("finish");
+      try { await this.n3ArmBoot(o.bootStart, log); }
+      catch (e) { log(`start at power-on unchanged: ${e instanceof Error ? e.message : e}`); }
+      await dev.sh(`rm -rf ${shq(N3_PERM.rootPrev)}`);
+      log(`${pkg.dir} is installed and running`);
+      return { ok: true, rolledBack: false, dir: pkg.dir };
     }
-    const script = [
-      "#!/system/bin/sh",
-      "LOCK=/data/dji/raven_hidden_ui.lock",
-      "[ -d \"$LOCK\" ] && exit 0",
-      "mkdir -p \"$LOCK\" || exit 0",
-      "trap 'rm -rf \"$LOCK\"' EXIT",
-      "setprop dji.glasses_service 0",
-      "sleep 1",
-      "killall -9 dji_glasses 2>/dev/null",
-      "sleep 1",
-      "rm -f /data/dji/hide_gui.log",
-      "setsid /system/bin/sh -c 'exec env LD_PRELOAD=/vendor/n3_hide_gui.so /system/bin/dji_glasses -g -f' </dev/null >/dev/null 2>&1 &",
-      "i=0",
-      "while [ $i -lt 60 ]; do",
-      "  grep -q '^hide plane' /data/dji/hide_gui.log 2>/dev/null && break",
-      "  sleep 0.2",
-      "  i=$((i+1))",
-      "done",
-      "killall -9 dji_glasses 2>/dev/null",
-      "echo done >> /data/dji/hide_gui.log",
-      "sync",
-      "",
-    ].join("\n");
-    await dev.push("/data/dji/raven_hidden_ui.sh", new TextEncoder().encode(script), 0o755);
-    log("hiding DJI's GUI plane for the trial…");
-    // The launcher blocks until the hide is done, so background it on the service lane and poll
-    // the log over ADB instead of waiting for the lane's reply.
-    const r = await runN3ServiceCommand(usb, "sh /data/dji/raven_hidden_ui.sh >/dev/null 2>&1 &");
-    if (r.error) throw new Error(`could not hide the stock GUI: ${r.error}`);
-    let hidden = false, done = false;
-    for (let i = 0; i < 60; i++) {
-      await wait(250);
-      const out = (await dev.sh("cat /data/dji/hide_gui.log 2>/dev/null || true")).out;
-      if (/^hide plane/m.test(out)) hidden = true;
-      if (/^done\s*$/m.test(out)) { done = true; break; }
+    const tail = (await dev.sh(
+      `tail -n 30 ${shq(`${N3_PERM.log}/boot.log`)} 2>/dev/null; ` +
+      `tail -n 20 ${shq(`${N3_PERM.log}/analog_view.log`)} 2>/dev/null`)).out.trim();
+    if (tail) log(`logs: ${tail.slice(-1000)}`);
+    await this.n3PermStop(log).catch(() => {});
+    let rolledBack = false;
+    if (prev.installed) {
+      log(`rolling back to ${prev.dir ?? "the previous version"}…`);
+      try { await this.n3RestorePrev(prevArmed, log); rolledBack = true; }
+      catch (e) { log(`rollback failed: ${e instanceof Error ? e.message : e}`); }
     }
-    if (!hidden) throw new Error("the stock GUI was not hidden (no hide log)");
-    if (!done) log("warning: the GUI hide launcher did not report done in time");
-    log("stock GUI hidden");
+    return { ok: false, rolledBack, error: "analog_view did not come up (see the log)" };
   }
 
   // The G3 route: SELinux is permissive, so the whole install runs over the ADB shell.
@@ -648,12 +1043,48 @@ export class RealGoggles implements Goggles {
   async uninstall(purge: boolean, log: (s: string) => void) {
     const st = await this.requireReady();
     if (st.model === "N3") {
-      // RAM-daemon trial: stop it (stock digital restored) and remove the /data tree. No /vendor
-      // write and no SELinux toggle, so there is nothing to undo there.
+      const dev = this.need();
+      const perm = await this.n3PermInfo();
       const ram = this.ramPaths();
+      if (perm.installed) {
+        await this.n3PermStop(log);
+        await this.n3Stop(ram, log);
+        log(purge ? "removing RAVEN and its saved channels…" : "removing RAVEN (saved channels are kept)…");
+        // Remove our boot trigger (leaving a foreign one untouched) before deleting the scripts;
+        // fail the uninstall if this cannot be verified so a stale trigger never blocks other mods.
+        await this.n3ArmBoot(false, log);
+        await this.n3VendorRw(log, async () => {
+          await this.n3Service("rm -f /vendor/raven_* /vendor/n3_hide_gui.so");
+          const left = (await dev.sh("ls /vendor/raven_* /vendor/n3_hide_gui.so 2>/dev/null")).out.trim();
+          if (left) throw new Error(`could not remove the flat /vendor files: ${left.slice(-120)}`);
+        });
+        const hiddenCleanup = [
+          N3_PERM.hiddenScript, N3_PERM.hiddenDemote, N3_PERM.hideLog, N3_PERM.hiddenLock,
+          "/data/dji/raven_restore_ui.lock", "/data/dji/.raven_n3_hide_gui_stage",
+        ];
+        if (purge) {
+          await dev.sh(`rm -rf ${shq(N3_PERM.dataRoot)} ${hiddenCleanup.map(shq).join(" ")}`);
+        } else {
+          const remove = [
+            N3_PERM.root, N3_PERM.rootNew, N3_PERM.rootPrev, `${N3_PERM.root}.failed`,
+            N3_PERM.state, N3_PERM.run, N3_PERM.log, RAVEN_N3.root, `${N3_PERM.dataRoot}/stage`,
+            N3_PERM.bootScript, N3_PERM.bootMain, N3_PERM.cacheBoot, N3_PERM.startScript,
+            N3_PERM.stopScript, N3_PERM.armScript, N3_PERM.disarmScript, N3_PERM.runView,
+            N3_PERM.restoreUi, N3_PERM.installFlat, ...hiddenCleanup,
+          ];
+          await dev.sh(`rm -rf ${remove.map(shq).join(" ")}`);
+        }
+        log("removed; the stock UI is running");
+        log("restart the goggles once to finish (radio fully stock)");
+        return;
+      }
+      // RAM-daemon trial only, or a broken/partial persistent install: remove any stale Raven
+      // boot trigger/scripts before deleting the /data tree so it cannot block another custom OS.
+      if ((await dev.sh(`[ -f ${shq(N3_PERM.disarmScript)} ] && echo yes`)).out.includes("yes"))
+        await this.n3ArmBoot(false, log);
       await this.n3Stop(ram, log);
       log(purge ? "removing the RAM runtime and saved channels…" : "removing the RAM runtime (saved channels are kept)…");
-      await this.need().sh(purge ? `rm -rf ${shq(ram.data_root)}` : `rm -rf ${shq(ram.root)} ${shq(ram.run_root)}`);
+      await dev.sh(purge ? `rm -rf ${shq(ram.data_root)}` : `rm -rf ${shq(ram.root)} ${shq(ram.run_root)}`);
       log("removed; the stock UI is running");
       log("a power cycle returns the radio fully to stock");
       return;
@@ -667,7 +1098,12 @@ export class RealGoggles implements Goggles {
 
   async setBootStart(on: boolean) {
     const st = await this.requireReady();
-    if (st.model === "N3") throw new Error("Start at power-on is not available on the Goggles N3.");
+    if (st.model === "N3") {
+      const perm = await this.n3PermInfo();
+      if (!perm.installed) throw new Error("RAVEN is not installed on the Goggles N3.");
+      await this.n3ArmBoot(on);
+      return;
+    }
     await this.tgd(on ? "arm" : "disarm");
   }
 
@@ -675,9 +1111,15 @@ export class RealGoggles implements Goggles {
     const dev = this.need();
     const id = identify((await dev.sh(IDENTITY_QUERY)).out);
     if (id.model === "N3") {
-      // Stop the viewer (stock digital restored); the staged /data files are left for a quick
-      // restart, and a reboot would clear the running process just the same.
-      await this.n3Stop(this.ramPaths());
+      const perm = await this.n3PermInfo();
+      if (perm.installed && !(await this.n3Alive())) {
+        // Permanent N3 session: stop analog_view and restore the stock UI.
+        await this.n3PermStop();
+      } else {
+        // RAM trial (stock digital restored); the staged /data files are left for a quick
+        // restart, and a reboot would clear the running process just the same.
+        await this.n3Stop(this.ramPaths());
+      }
     } else {
       await this.tgd("leave-ram");
     }
@@ -689,7 +1131,7 @@ export class RealGoggles implements Goggles {
 class MockGoggles implements Goggles {
   readonly mock = true;
   constructor(kind: MockKind = "clean") {
-    if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: false, permissive: false });
+    if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: true, permissive: false });
     if (kind === "installed") Object.assign(this.s, { raven: "0.2.9", dir: "v0.2.9-1a2b3c4d", bootStart: true, running: true, lastBoot: "ok" });
     if (kind === "tinkerglass") Object.assign(this.s, { other: "tinkerglass 0.3.0", mode: { route: "blocked", reason:
       "tinkerglass 0.3.0 is on these goggles (demo). tinkerglass isn't supported yet: support for adding RAVEN to tinkerglass is coming later. For now: remove tinkerglass with its own app (Uninstall), restart the goggles, then connect again." } });

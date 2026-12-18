@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { RealGoggles } from "../src/lib/goggles.ts";
+import { RealGoggles, n3HiddenUiScript, n3HiddenUiDemoteScript } from "../src/lib/goggles.ts";
+import { fastForward } from "./lane-fake.mjs";
 
 // G3: SELinux is permissive, so the whole install runs over the ADB shell (g.tgd).
 async function install(after) {
@@ -58,24 +59,43 @@ const N3_RAM = {
   entry: "mods/twotoz_analog/bin/analog_view", daemon: "mods/twotoz_analog/bin/rk_analogd",
   fonts: "lib/ui", args: ["--freq", "5865"],
 };
-async function installN3Ram(up, { ram = N3_RAM } = {}) {
+async function installN3Ram(up, { ram = N3_RAM, pidAfter = 0, failLaunches = 0, t } = {}) {
   const g = new RealGoggles();
   const steps = [], sh = [], pushed = [], logs = [];
+  let launched = false, launches = 0, pidChecks = 0;
   g.pkgs.set("test", n3Package());
   g.state = async () => ({ mode: { route: "standalone" }, model: "N3", firmware: "01.00.0900", firmwareOk: true, ready: true });
   g.need = () => ({
-    sh: async cmd => { sh.push(cmd); return { code: 0, out: "" }; },
+    sh: async cmd => {
+      sh.push(cmd);
+      if (/setsid/.test(cmd) && /analog_view/.test(cmd)) {
+        launches++;
+        if (launches <= failLaunches) return { code: 1, out: "launch failed\n" };
+        launched = true;
+        return { code: 0, out: "" };
+      }
+      if (/pidof analog_view/.test(cmd)) {
+        if (!launched) return { code: 0, out: "" };
+        if (/echo up/.test(cmd)) return { code: 0, out: "up\n" };
+        pidChecks++;
+        return { code: 0, out: pidChecks > pidAfter ? "4242\n" : "" };
+      }
+      return { code: 0, out: "" };
+    },
     push: async (path) => { pushed.push(path); },
   });
   g.n3Stop = async () => { sh.push("stop"); };
   g.n3HideStockGui = async () => { sh.push("hide-gui"); };
   g.n3WaitUp = async () => up;
   let result, thrown;
-  try {
-    result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {}, ...(ram ? { ram } : {}) } }, {
-      target: "ram", bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
-    });
-  } catch (e) { thrown = e; }
+  const run = async () => {
+    try {
+      result = await g.run({ build: { id: "test", model: "N3", firmware: ["01.00.0900"], standalone: {}, ...(ram ? { ram } : {}) } }, {
+        target: "ram", bootStart: false, log: s => logs.push(s), step: s => steps.push(s), progress() {},
+      });
+    } catch (e) { thrown = e; }
+  };
+  if (t) await fastForward(t, run()); else await run();
   return { result, thrown, steps, sh, pushed, logs };
 }
 
@@ -91,7 +111,9 @@ test("N3 hides the stock GUI, stages only the receiver bins and fonts, launches 
   assert.ok(pushed.includes("/data/raven/ram/version"));
   assert.ok(!pushed.some(p => /\/bin\/tgd$|core\/display\.so$/.test(p)), "the /vendor install payload is not staged");
   // the viewer is launched from /data with the font dir and detached
-  assert.ok(sh.some(c => /TG_UI_FONTS=.*\/data\/raven\/ram\/lib\/ui.* setsid .*\/data\/raven\/ram\/mods\/twotoz_analog\/bin\/analog_view/.test(c)));
+  const launch = sh.find(c => /TG_UI_FONTS=.*\/data\/raven\/ram\/lib\/ui.* setsid .*\/data\/raven\/ram\/mods\/twotoz_analog\/bin\/analog_view/.test(c));
+  assert.ok(launch);
+  assert.ok(/exec 3>&-.*exec "\$0" "\$@"/.test(launch), "the launch closes the shell's inherited descriptors");
   assert.ok(sh.some(c => /chmod 755 .*analog_view.* .*rk_analogd/.test(c)));
   assert.equal(sh[0], "stop", "any earlier trial is stopped first");
   assert.ok(sh.includes("hide-gui"), "the stock GUI plane is hidden before the trial");
@@ -112,4 +134,51 @@ test("N3 reports the viewer log and stops when analog_view does not come up", as
 test("N3 refuses a build without a RAM-daemon descriptor", async () => {
   const { thrown } = await installN3Ram(true, { ram: null });
   assert.match(thrown.message, /no N3 RAM-daemon descriptor/);
+});
+
+test("N3 hide script keeps the hidden dji_glasses alive after a successful hide", () => {
+  const script = n3HiddenUiScript();
+  const demote = n3HiddenUiDemoteScript();
+  assert.match(script, /LD_PRELOAD=\/vendor\/n3_hide_gui\.so \/system\/bin\/nice -n 19 \/system\/bin\/dji_glasses/);
+  assert.match(script, /while \[ \$i -lt 400 \]/);
+  assert.match(script, /setsid \/system\/bin\/sh \/data\/dji\/raven_hidden_ui_demote\.sh/);
+  assert.match(demote, /chrt -o -p "\$tid" 0/);
+  // The process is killed once before the new hidden launch and once when hiding fails; a
+  // successful hide must not kill it, so the omc_keys (5D joystick) uinput device stays present.
+  assert.equal((script.match(/killall -9 dji_glasses/g) ?? []).length, 2);
+  const failed = script.indexOf("if ! grep -q '^hide plane'");
+  const success = script.indexOf("echo done >> /data/dji/hide_gui.log", failed);
+  assert.ok(failed > 0 && success > failed);
+  assert.ok(!/killall -9 dji_glasses/.test(script.slice(script.indexOf("fi", failed) + 2, success)),
+    "no killall between the failure branch and the success log");
+});
+
+test("N3 stop stops the hidden stock UI before restoring the stock init service", async () => {
+  const sh = [];
+  const g = new RealGoggles();
+  g.need = () => ({ sh: async cmd => {
+    sh.push(cmd);
+    if (/echo up/.test(cmd)) return { code: 1, out: "" };
+    return { code: 0, out: "" };
+  } });
+  await g.n3Stop(N3_RAM);
+  const restore = sh.at(-1);
+  assert.match(restore, /pidof dji_glasses/);
+  assert.match(restore, /pkill -9 -x dji_glasses/);
+  assert.ok(restore.indexOf("pkill -9 -x dji_glasses") < restore.indexOf("setprop ctl.start dji_glasses"),
+    "the hidden instance is killed before init starts the stock one");
+});
+
+test("N3 waits through transient empty pidof checks without relaunching analog_view", async t => {
+  const { result, sh, logs } = await installN3Ram(true, { pidAfter: 2, t });
+  assert.equal(result.ok, true);
+  assert.equal(sh.filter(c => /setsid/.test(c)).length, 1, "no duplicate launch while pidof is briefly empty");
+  assert.ok(!logs.some(s => /did not start; launching again/.test(s)));
+});
+
+test("N3 retries the launch when the launch shell reports failure", async t => {
+  const { result, sh, logs } = await installN3Ram(true, { failLaunches: 1, t });
+  assert.equal(result.ok, true);
+  assert.equal(sh.filter(c => /setsid/.test(c)).length, 2);
+  assert.ok(logs.some(s => /launch failed/.test(s)));
 });

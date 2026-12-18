@@ -16,10 +16,11 @@ export interface Build {
   firmware: string[];
   /** the standalone package (RAVEN with its own runtime), the one this flasher installs */
   standalone?: { size: number; sha256: string; url: string };
-  /** N3 only: how to run the package as a non-persistent RAM-daemon trial from /data, with no
-   *  /vendor install and no SELinux toggle (raven-analog/raven ram_descriptor). The flasher stages
-   *  the `push` prefixes from the package onto `root`, then launches `entry` under the root ADB
-   *  shell; it loads the Sparrow2 hook on-device, starts the daemon and draws VIDEO0 itself. */
+  /** N3 only: how to run the package as a non-persistent RAM-daemon trial from /data/raven/ram
+   *  with no /vendor write and no SELinux toggle (raven-analog/raven ram_descriptor). The flasher
+   *  stages the `push` prefixes from the package onto `root`, then launches `entry` under the root
+   *  ADB shell; it loads the Sparrow2 hook on-device, starts the daemon and draws VIDEO0 itself.
+   *  The permanent N3 install is separate (see n3-scripts.ts). */
   ram?: RamDescriptor;
 }
 
