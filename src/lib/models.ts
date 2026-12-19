@@ -1,7 +1,7 @@
 import type { Build } from "./builds.ts";
 
 // Single toggle to show/hide Goggles N3 on the website and flasher UI.
-export const ENABLE_N3 = true;
+export const ENABLE_N3 = false;
 
 // Raven profiles g3_1600 and n3_0900 (raven-analog/raven#24).
 export const models = {
