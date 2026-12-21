@@ -29,7 +29,7 @@
   // the running (or last) install
   type Phase = "download" | "upload" | "start" | "finish";
   let run = $state<{ build: Build | null; target: "ram" | "vendor"; remove: boolean; phase: Phase; pct: number;
-    log: string[]; ok?: boolean; rolledBack?: boolean; error?: string } | null>(null);
+    log: string[]; drawing?: boolean; ok?: boolean; rolledBack?: boolean; error?: string } | null>(null);
   let bundles = new Map<string, Bundle>();
 
   const usb = typeof navigator !== "undefined" && "usb" in navigator;
@@ -67,10 +67,10 @@
     finally { busy = ""; }
   }
 
-  async function refresh() {
+  async function refresh(pending?: Promise<Build[]>) {
     confirmClean = false;
     st = await gog.state();
-    builds = st.mode.route === "blocked" ? [] : mock ? mockBuilds : await fetchBuilds();
+    builds = st.mode.route === "blocked" ? [] : mock ? mockBuilds : await (pending ?? fetchBuilds());
     ensureSelection();
   }
 
@@ -82,7 +82,13 @@
   // model or untested firmware lands on the detection-only card. No model is chosen by hand.
   const connect = () => guard("Connecting…", async () => {
     trace = [];
-    await gog.connect(note, ENABLE_N3 ? "auto" : "G3"); await refresh(); screen = "pick";
+    // Only public metadata. Never fetch a package until the user picks an action.
+    const pending = mock ? undefined : fetchBuilds();
+    // Connection may fail, take longer than the fetch, or lead to a blocked device.
+    pending?.catch(() => {});
+    await gog.connect(note, ENABLE_N3 ? "auto" : "G3");
+    await refresh(pending);
+    screen = "pick";
   });
 
   async function start(target: "ram" | "vendor") {
@@ -93,7 +99,7 @@
     run = { build: b, target, remove: false, phase: "download", pct: 0, log: [] };
     screen = "install";
     const log = (s: string) => {
-      const ts = new Date().toISOString().slice(11, 19);
+      const ts = new Date().toISOString().slice(11, 23);
       run!.log = [...run!.log.slice(-200), `[${ts}] ${s}`];
     };
     log(`starting ${target} for ${b.id} (${b.channel}, ${b.model ?? "G3"})`);
@@ -113,6 +119,7 @@
           else if (s === "finish") run!.phase = "finish";
           else if (s === "commit") run!.pct = 1;
         },
+        uiDrawing: drawing => { run!.drawing = drawing; },
         progress: (d, t) => (run!.pct = t ? d / t : 0),
       });
       run.ok = r.ok; run.rolledBack = r.rolledBack; run.error = r.error;
@@ -130,7 +137,7 @@
     run = { build: null, target: "vendor", remove: true, phase: "upload", pct: 0, log: [] };
     screen = "install";
     const log = (s: string) => {
-      const ts = new Date().toISOString().slice(11, 19);
+      const ts = new Date().toISOString().slice(11, 23);
       run!.log = [...run!.log.slice(-200), `[${ts}] ${s}`];
     };
     log("starting RAVEN removal");
@@ -170,7 +177,7 @@
   const PHASES: { id: Phase; label: (t: "ram" | "vendor") => string }[] = [
     { id: "download", label: () => "Download and check build" },
     { id: "upload", label: () => "Upload to the goggles" },
-    { id: "start", label: () => "Start and health check" },
+    { id: "start", label: () => run?.drawing ? "RAVEN UI running · final health check" : "Start and health check" },
     { id: "finish", label: (t) => (t === "ram" ? "Running from RAM" : "Keep it, boot start") },
   ];
   const order: Phase[] = ["download", "upload", "start", "finish"];

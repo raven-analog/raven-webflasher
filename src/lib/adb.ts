@@ -30,6 +30,7 @@ export const adbDevice = (d: USBDevice, o: AdbOpts = {}): AdbDaemonWebUsbDevice 
   return i ? new AdbDaemonWebUsbDevice(d, i, webusb(o)) : undefined;
 };
 
+export interface Upload { path: string; data: Uint8Array; mode: number }
 export interface Shell { out: string; code: number }
 
 export class GogglesAdb {
@@ -84,9 +85,18 @@ export class GogglesAdb {
   }
 
   async push(path: string, data: Uint8Array, mode = 0o644): Promise<void> {
+    await this.pushMany([{ path, data, mode }]);
+  }
+
+  /** Reuse one sync socket. Each SEND must finish before the next one starts. */
+  async pushMany(files: Upload[], sent?: (bytes: number) => void): Promise<void> {
     const sync = await this.adb.sync();
     try {
-      await sync.write({ filename: path, file: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(data); c.close(); } }), permission: mode });
+      for (const { path, data, mode } of files) {
+        const file = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(data); c.close(); } });
+        await sync.write({ filename: path, file, permission: mode });
+        sent?.(data.byteLength);
+      }
     } finally { await sync.dispose(); }
   }
 

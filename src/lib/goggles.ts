@@ -24,6 +24,7 @@ import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb, runN3ServiceCommand } from "./usb-enable.ts";
 import { remountVendor } from "./vendor.ts";
 import { OTHERS, PROBE, RAVEN, RAVEN_N3, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
+import { sendStage } from "./stage.ts";
 import { readPackage, type Package, type PkgFile } from "./package.ts";
 import { isRootContext, observeSelinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
 import {
@@ -59,6 +60,7 @@ export interface RunOpts {
   log: (s: string) => void;
   step: (s: Step) => void;
   progress: (done: number, total: number) => void;
+  uiDrawing?: (drawing: boolean) => void;
 }
 
 export interface RunResult { ok: boolean; rolledBack: boolean; error?: string; dir?: string }
@@ -684,7 +686,7 @@ export class RealGoggles implements Goggles {
     return pkg;
   }
 
-  private async upload(pkg: Package, o: RunOpts) {
+  private async upload(pkg: Package, o: RunOpts, update: boolean) {
     const dev = this.need();
     const dirs = new Set<string>([`${RAVEN.stage}/files`]);
     for (const f of pkg.files) dirs.add(`${RAVEN.stage}/files/${f.path}`.replace(/\/[^/]+$/, ""));
@@ -692,17 +694,13 @@ export class RealGoggles implements Goggles {
     // rest of the tree at commit and removes the stage afterwards
     const m = RAVEN.treeMode;
     const r = await dev.sh(`umask 022; { [ -d ${RAVEN.data} ] || mkdir -m ${m} ${RAVEN.data}; } && rm -rf ${RAVEN.stage} && ` +
-      `mkdir -m ${m} ${RAVEN.stage} && mkdir -p ${[...dirs].map(shq).join(" ")}`);
+      `mkdir -m ${m} ${RAVEN.stage} && mkdir -p ${[...dirs].map(shq).join(" ")} && ` +
+      `{ busybox --list 2>/dev/null | grep -x gunzip || true; }`);
     if (r.code !== 0) throw new Error(`cannot prepare ${RAVEN.stage}: ${r.out.trim().slice(-200)}`);
-    const total = pkg.files.reduce((n, f) => n + f.size, 0);
-    let done = 0;
-    for (const f of pkg.files) {
-      await dev.push(`${RAVEN.stage}/files/${f.path}`, f.data, f.mode);
-      done += f.size;
-      o.progress(done, total);
-    }
-    await dev.push(`${RAVEN.stage}/index`, new TextEncoder().encode(pkg.index), 0o644);
-    await dev.sh(`chmod 755 ${RAVEN.stageTgd}`);
+    const t0 = performance.now();
+    const { total, original } = await sendStage(dev, pkg, /^gunzip\r?$/m.test(r.out), update, o.progress);
+    const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+    o.log(`staged ${original} bytes in ${elapsed} s (${total} bytes over ADB)`);
   }
 
   /** Start the session as at boot: tgd in the stock UI's domain (`su` may runcon into it only
@@ -711,20 +709,29 @@ export class RealGoggles implements Goggles {
     await this.tgd("start --detach", `runcon ${RAVEN.sessionDomain} ${RAVEN.tgd}`);
   }
 
-  private async waitHealthy(log: (s: string) => void, graceMs: number = START_GRACE_MS): Promise<TgdStatus | null> {
+  private async waitHealthy({ log, uiDrawing }: RunOpts): Promise<TgdStatus | null> {
     const t0 = Date.now();
-    let last: TgdStatus | null = null, seen = false, told = false;
+    let last: TgdStatus | null = null, seen = false, told = false, drawing = false;
     while (Date.now() - t0 < HEALTH_TIMEOUT_MS) {
       await wait(1000);
       try { last = await this.status(); } catch (e) { log(`waiting: ${e instanceof Error ? e.message : e}`); continue; }
       if (healthy(last)) return last;
       if (last?.session?.running) {
         seen = true;
-        if (!told && /ui=\d+/.test(last.session.info ?? "") && !/ui=0\b/.test(last.session.info ?? "")) {
+        const ui = last.session.info?.match(/\bui=([1-9]\d*)\b/)?.[1];
+        if (!told && ui) {
           told = true;
           log("the modded UI is up; tgd checks its health 35 s after it started…");
         }
-      } else if (seen || Date.now() - t0 >= graceMs) return last;
+        // An early loader report is useful feedback, never a pass for finalize or boot.
+        const report = last.session.health?.match(/^pid=(\d+) loaded=(\d+) expected=(\d+) frames=([1-9]\d*)\b/);
+        const ready = !!report && report[1] === ui && report[2] === report[3];
+        if (ready !== drawing) {
+          drawing = ready;
+          uiDrawing?.(ready);
+          if (ready) log("RAVEN UI is drawing frames. Keep USB connected until the health check finishes.");
+        }
+      } else if (seen || Date.now() - t0 >= START_GRACE_MS) return last;
     }
     return last;
   }
@@ -998,7 +1005,7 @@ export class RealGoggles implements Goggles {
 
     o.step("upload");
     log(`uploading ${pkg.files.length} files…`);
-    await this.upload(pkg, o);
+    await this.upload(pkg, o, !!before?.installed);
 
     o.step("commit");
     log(ram ? "installing into RAM…" : "installing (atomic swap, /vendor read-only afterwards)…");
@@ -1011,7 +1018,8 @@ export class RealGoggles implements Goggles {
     await this.startSession();
 
     o.step("health");
-    const after = await this.waitHealthy(log);
+    const after = await this.waitHealthy(o);
+    o.uiDrawing?.(false);
 
     if (healthy(after)) {
       o.step("finish");

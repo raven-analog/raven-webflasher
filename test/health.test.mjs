@@ -182,3 +182,24 @@ test("N3 retries the launch when the launch shell reports failure", async t => {
   assert.equal(sh.filter(c => /setsid/.test(c)).length, 2);
   assert.ok(logs.some(s => /launch failed/.test(s)));
 });
+
+test("G3 shows drawing only for the current UI and still waits for tgd", async t => {
+  const g = new RealGoggles();
+  const session = (ui, health, healthy = 0) => ({
+    session: { running: true, info: `mode=start tgd=50 ui=${ui} started=1 healthy=${healthy}`, health },
+  });
+  const report = "pid=71 loaded=5 expected=5 frames=11 t=2";
+  const final = session(72, null, 1);
+  const responses = [
+    session(70, report), session(71, report.replace("loaded=5", "loaded=4")),
+    session(71, report.replace("frames=11", "frames=0")),
+    session(71, report), session(72, report), final,
+  ];
+  const changes = [];
+  g.status = async () => responses.shift();
+  const r = await fastForward(t, Promise.resolve().then(() => g.waitHealthy({
+    log() {}, uiDrawing: drawing => changes.push([drawing, responses.length]),
+  })));
+  assert.deepEqual(changes, [[true, 2], [false, 1]]);
+  assert.equal(r.value, final);
+});
