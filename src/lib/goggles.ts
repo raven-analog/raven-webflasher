@@ -23,7 +23,7 @@ import type { Bundle, RamDescriptor } from "./builds.ts";
 import { GogglesAdb, adbDevice, pickGoggles, type AdbOpts } from "./adb.ts";
 import { enableAdb as enableAdbOverUsb, runN3ServiceCommand } from "./usb-enable.ts";
 import { remountVendor } from "./vendor.ts";
-import { PROBE, RAVEN, RAVEN_N3, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
+import { OTHERS, PROBE, RAVEN, RAVEN_N3, parseProbe, classify, type InstallMode, type TgdStatus } from "./install-mode.ts";
 import { readPackage, type Package, type PkgFile } from "./package.ts";
 import { isRootContext, observeSelinux, readSelinux, selinuxDetails, selinuxSummary, type SelinuxCheck } from "./selinux.ts";
 import {
@@ -73,6 +73,8 @@ export interface Goggles {
   state(): Promise<GogState>;
   run(bundle: Bundle, o: RunOpts): Promise<RunResult>;
   uninstall(purge: boolean, log: (s: string) => void): Promise<void>;
+  /** Delete the files an inactive tinkerglass left on /vendor (`mode.cleanup`). Its settings stay. */
+  removeTinkerglass(): Promise<void>;
   setBootStart(on: boolean): Promise<void>;
   leaveRam(): Promise<void>;
   close(): Promise<void>;
@@ -619,7 +621,7 @@ export class RealGoggles implements Goggles {
       readyReason = permissive ? undefined : selinuxSummary(this.lastSelinux);
     }
     const probe = parseProbe((await dev.sh(PROBE)).out);
-    const mode = classify(probe);
+    const mode = classify(probe, id.model === "G3");
     let raven: string | null, ram: boolean, running: boolean, dir: string | null;
     let bootStart = false, lastBoot: string | null = null, lastCrash: string | null = null;
     if (id.model === "N3") {
@@ -653,7 +655,7 @@ export class RealGoggles implements Goggles {
     }
     return {
       ...id, permissive, ready, readyReason, selinux: this.lastSelinux, mode,
-      other: probe.tinkerglass.present ? `tinkerglass ${probe.tinkerglass.status?.version ?? ""}`.trim()
+      other: probe.tinkerglass.present ? `tinkerglass ${probe.tinkerglass.version ?? ""}`.trim()
         : probe.tinkerglass.partial ? "tinkerglass (incomplete uninstall)"
         : probe.tinkerglass.usbActive ? "tinkerglass USB"
         : probe.natartos.present ? "natartos" : null,
@@ -1096,6 +1098,28 @@ export class RealGoggles implements Goggles {
     log("restart the goggles once to finish (radio fully stock, SELinux back to normal)");
   }
 
+  async removeTinkerglass() {
+    // read afresh: tinkerglass must still be inactive right before its files go
+    const st = await this.requireReady();
+    if (st.mode.route !== "blocked" || st.mode.cleanup !== "tinkerglass")
+      throw new Error(st.mode.route === "blocked" ? `${st.mode.reason} Nothing was removed.` : "There are no tinkerglass files to remove.");
+    const sh = (cmd: string) => this.need().sh(cmd);
+    const root = OTHERS.tinkerglassRoot;
+    let failed = "";
+    try {
+      const rw = await remountVendor(sh, "rw");
+      if (!rw.ok) failed = `could not make /vendor writable (${rw.out.slice(-120) || rw.observed}); nothing was removed`;
+      else {
+        const r = await sh(`rm -rf ${root} 2>&1; sync; if [ -e ${root} ] || [ -L ${root} ]; then echo @@LEFT; else echo @@GONE; fi`);
+        if (!r.out.includes("@@GONE")) failed = `could not remove all of ${root} (${r.out.replace("@@LEFT", "").trim().slice(-160) || "no answer"})`;
+      }
+    } finally {
+      const ro = await remountVendor(sh, "ro");
+      if (!ro.ok) failed += `${failed ? "; " : ""}/vendor is not read-only now: restart the goggles`;
+    }
+    if (failed) throw new Error(failed);
+  }
+
   async setBootStart(on: boolean) {
     const st = await this.requireReady();
     if (st.model === "N3") {
@@ -1133,6 +1157,8 @@ class MockGoggles implements Goggles {
   constructor(kind: MockKind = "clean") {
     if (kind === "n3") Object.assign(this.s, { model: "N3", firmware: models.N3.firmware, bootStartPossible: true, permissive: false });
     if (kind === "installed") Object.assign(this.s, { raven: "0.2.9", dir: "v0.2.9-1a2b3c4d", bootStart: true, running: true, lastBoot: "ok" });
+    if (kind === "leftover") Object.assign(this.s, { other: "tinkerglass (incomplete uninstall)", mode: { route: "blocked", cleanup: "tinkerglass", reason:
+      "tinkerglass was uninstalled, but left files behind (demo). They have to go before RAVEN can be installed." } });
     if (kind === "tinkerglass") Object.assign(this.s, { other: "tinkerglass 0.3.0", mode: { route: "blocked", reason:
       "tinkerglass 0.3.0 is on these goggles (demo). tinkerglass isn't supported yet: support for adding RAVEN to tinkerglass is coming later. For now: remove tinkerglass with its own app (Uninstall), restart the goggles, then connect again." } });
   }
@@ -1162,11 +1188,12 @@ class MockGoggles implements Goggles {
     await wait(600); log("removed; the stock UI is running");
     Object.assign(this.s, { raven: null, dir: null, ram: false, bootStart: false, running: false });
   }
+  async removeTinkerglass() { await wait(600); Object.assign(this.s, { other: null, mode: { route: "standalone" } }); }
   async setBootStart(on: boolean) { await wait(200); this.s.bootStart = on; }
   async leaveRam() { await wait(300); Object.assign(this.s, { ram: false, raven: null, dir: null, running: false }); }
   async close() {}
 }
 
-export type MockKind = "n3" | "clean" | "installed" | "tinkerglass";
+export type MockKind = "n3" | "clean" | "installed" | "tinkerglass" | "leftover";
 export const makeGoggles = (mock: boolean, kind: MockKind = "clean"): Goggles =>
   (mock ? new MockGoggles(kind) : new RealGoggles());

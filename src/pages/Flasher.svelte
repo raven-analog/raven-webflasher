@@ -11,8 +11,9 @@
   const q = new URLSearchParams(location.search);
   const mock = q.has("mock");
   // ?mock=installed / ?mock=tinkerglass: pretend goggles with RAVEN on them / with tinkerglass
+  // ?mock=leftover: with the files an uninstalled tinkerglass left behind
   const mk = q.get("mock");
-  const gog = makeGoggles(mock, mk === "installed" || mk === "tinkerglass" || mk === "n3" ? mk : "clean");
+  const gog = makeGoggles(mock, mk === "installed" || mk === "tinkerglass" || mk === "leftover" || mk === "n3" ? mk : "clean");
 
   type Screen = "connect" | "pick" | "install" | "done";
   let screen = $state<Screen>("connect");
@@ -67,6 +68,7 @@
   }
 
   async function refresh() {
+    confirmClean = false;
     st = await gog.state();
     builds = st.mode.route === "blocked" ? [] : mock ? mockBuilds : await fetchBuilds();
     ensureSelection();
@@ -141,6 +143,13 @@
     try { st = await gog.state(); } catch { /* reconnecting */ }
     screen = "done";
   }
+
+  // deleting takes a second click, and asks again after every new check
+  let confirmClean = $state(false);
+  const removeTinkerglass = () => guard("Removing tinkerglass files…", async () => {
+    confirmClean = false;
+    await gog.removeTinkerglass(); await refresh();
+  });
 
   const toggleBoot = () => guard("Changing start at power-on…", async () => { await gog.setBootStart(!st?.bootStart); await refresh(); });
 
@@ -270,7 +279,16 @@
           <div class="card noloader">
             <h3>Nothing can be installed right now</h3>
             <p>{st.mode.reason}</p>
-            <button class="btn" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>{busy || "Check again"}</button>
+            {#if st.mode.cleanup}
+              {#if confirmClean}
+                <p>This deletes the folder /vendor/tinkerglass for good. Your tinkerglass settings in /data/tinkerglass stay.</p>
+                <button class="btn red" onclick={removeTinkerglass} disabled={!!busy}>{busy || "Yes, delete it"}</button>
+                <button class="btn" onclick={() => (confirmClean = false)} disabled={!!busy}>Cancel</button>
+              {:else}
+                <button class="btn red" onclick={() => (confirmClean = true)} disabled={!!busy}>{busy || "Remove tinkerglass files"}</button>
+              {/if}
+            {/if}
+            {#if !confirmClean}<button class="btn" onclick={() => guard("Checking…", refresh)} disabled={!!busy}>{busy || "Check again"}</button>{/if}
           </div>
         {:else}
           <div class="route alone">
@@ -521,6 +539,7 @@
   .st .i{width:26px;font-weight:700}
   .st.ok .i{color:var(--lock)}.st.failed .i,.st.run .i{color:var(--red)}.st.wait{color:var(--faint)}
   .st .m{margin-left:auto;color:var(--muted);font-size:14px}
+  .noloader .btn+.btn{margin-top:10px}
   .log{font:12.5px/1.6 ui-monospace,Consolas,monospace;color:var(--faint);padding:14px 24px;border-top:1px solid var(--line);min-height:96px;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
   .result{text-align:center;margin:10px 0 28px}
   .result h1{font-size:28px}
