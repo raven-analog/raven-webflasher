@@ -79,24 +79,53 @@ export function checkRam(r, s = (v, n = 200) => String(v ?? "").slice(0, n)) {
 
 let listCache = { at: 0, builds: [], assets: new Map() };
 
+// Keep only the last successful release page's immutable manifest assets. A
+// replacement gets a new GitHub asset ID. Re-check the release and zip on every refresh.
+let manifests = new Map();
+const MANIFEST_CONCURRENCY = 4;
+
 async function listFromGitHub() {
   const r = await gh(`https://api.github.com/repos/${REPO}/releases?per_page=50`);
   if (!r.ok) throw new Error(`GitHub releases: HTTP ${r.status}`);
-  const builds = [], assets = new Map();
+  const entries = [];
   for (const rel of await r.json()) {
     if (rel.draft) continue;
     for (const a of rel.assets ?? []) {
       if (!a.name.startsWith("raven-") || !a.name.endsWith(".json")) continue;
       const pkg = rel.assets.find((z) => z.name === a.name.replace(/\.json$/, "-standalone.zip"));
-      if (!pkg) continue;
-      const jr = await gh(a.url, "application/octet-stream");
-      if (!jr.ok) continue;
-      const e = checkEntry(await jr.json().catch(() => null), rel);
-      if (!e || assets.has(`${e.id}/standalone`)) continue;
-      if (typeof pkg.size === "number" && pkg.size !== e.standalone.size) continue;
-      builds.push(e);
-      assets.set(`${e.id}/standalone`, { url: pkg.url, size: e.standalone.size, sha256: e.standalone.sha256 });
+      if (pkg) entries.push({ rel, a, pkg });
     }
+  }
+
+  const next = new Map();
+  let cursor = 0;
+  async function worker() {
+    while (cursor < entries.length) {
+      const item = entries[cursor++];
+      const { a, rel } = item;
+      let raw = manifests.get(a.id);
+      if (!raw) {
+        const jr = await gh(a.url, "application/octet-stream");
+        if (!jr.ok) continue;
+        raw = await jr.json().catch(() => null);
+      }
+      item.build = checkEntry(raw, rel);
+      if (item.build && Number.isSafeInteger(a.id)) next.set(a.id, raw);
+    }
+  }
+  // Drain outstanding requests before allowing a retry after a network error.
+  const workers = Array.from({ length: Math.min(entries.length, MANIFEST_CONCURRENCY) }, worker);
+  const failed = (await Promise.allSettled(workers)).find(r => r.status === "rejected");
+  if (failed) throw failed.reason;
+  manifests = next;
+
+  // Keep GitHub release order for duplicate IDs, independent of response time.
+  const builds = [], assets = new Map();
+  for (const { build: e, pkg } of entries) {
+    if (!e || assets.has(`${e.id}/standalone`)) continue;
+    if (typeof pkg.size === "number" && pkg.size !== e.standalone.size) continue;
+    builds.push(e);
+    assets.set(`${e.id}/standalone`, { url: pkg.url, size: e.standalone.size, sha256: e.standalone.sha256 });
   }
   return { builds, assets };
 }
@@ -113,8 +142,14 @@ async function listFromLocal() {
   return { builds, assets };
 }
 
+let refreshing;
 async function buildList() {
   if (Date.now() - listCache.at < LIST_TTL_MS) return listCache;
+  refreshing ??= refreshList().finally(() => { refreshing = undefined; });
+  return refreshing;
+}
+
+async function refreshList() {
   const l = LOCAL ? await listFromLocal() : await listFromGitHub();
   const rank = { stable: 0, latest: 1, test: 2 };
   l.builds.sort((a, b) => rank[a.channel] - rank[b.channel] || b.date.localeCompare(a.date));
