@@ -197,11 +197,12 @@ const scripted = (model, enforce, calls, opts = {}) => {
   const devmemSig = opts.devmemSig ?? null;
   const usb = "usb" in opts ? opts.usb : {};   // the service lane handle; undefined means no lane
   const id = model === "N3" ? "e3t_zv300\ne3t_zv300\n29024\n\n" : "e3t_zv902\ne3t_zv902\n38460\n10.00.67.17\n";
-  const probe = "@@RAVEN_OFF\n@@TG_OFF\n@@USB\nnormal\n\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n\n@@END";
+  const probe = opts.probe ?? "@@RAVEN_OFF\n@@TG_OFF\n@@USB\nnormal\n\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n\n@@END";
   return {
     usb,
     sh: async (cmd) => {
       calls.push(cmd);
+      const own = opts.sh?.(cmd); if (own !== undefined) return { code: 0, out: own };
       if (cmd.includes("ro.product.name")) return { code: 0, out: id };
       if (cmd.includes("id -Z")) return { code: 0, out: context };
       if (cmd === "id 2>&1") return { code: 0, out: idOut };
@@ -248,4 +249,49 @@ test("G3: the kernel enforce-word devmem path is still used", async t => {
   const g3 = await stateOf(t, "G3", "Enforcing", { devmemSig: "0x01000100" });
   assert.equal(g3.st.model, "G3");
   assert.ok(g3.calls.some((c) => c.includes("devmem")), "G3 still pokes the enforce word");
+});
+
+// ---- the files an inactive tinkerglass leaves on /vendor ----
+const tgGoggles = async (t, { left = "@@PARTIAL\n", rmOut = "@@GONE\n", remounts = true, model = "G3" } = {}) => {
+  let mount = "ro", files = true;
+  const calls = [];
+  const probe = () => `@@RAVEN_OFF\n@@TG_OFF\n${files ? left : ""}@@USB\nadb\n\n@@PRELOAD\n@@PROGRAMS\n@@BOOTCMD\n\n@@END`;
+  const sh = (cmd) => {
+    if (cmd.includes("@@END")) return probe();
+    if (cmd.startsWith("mount -o remount,")) { if (remounts) mount = cmd.includes("remount,rw") ? "rw" : "ro"; return ""; }
+    if (cmd.includes("/proc/mounts")) return `/dev/block/v /vendor ext4 ${mount},seclabel 0 0\n`;
+    if (cmd.startsWith("rm -rf")) { assert.equal(mount, "rw"); if (rmOut.includes("@@GONE")) files = false; return rmOut; }
+  };
+  t.mock.method(GogglesAdb, "allowed", async () => scripted(model, "Permissive", calls, { sh }));
+  const g = new RealGoggles({});
+  await run(t, g.connect());
+  return { g, calls, rms: () => calls.filter((c) => c.startsWith("rm ")), mount: () => mount };
+};
+
+test("G3: tinkerglass leftovers are removed, only from /vendor, and an install is possible after it", async (t) => {
+  const x = await tgGoggles(t);
+  assert.equal((await run(t, x.g.state())).mode.cleanup, "tinkerglass");
+  await run(t, x.g.removeTinkerglass());
+  assert.equal(x.rms().length, 1);
+  assert.match(x.rms()[0], /^rm -rf \/vendor\/tinkerglass 2>&1;/);
+  assert.equal(x.mount(), "ro");
+  assert.equal((await run(t, x.g.state())).mode.route, "standalone");
+});
+
+test("tinkerglass that became active, an N3 and a read-only /vendor: nothing is removed", async (t) => {
+  const active = await tgGoggles(t, { left: "@@PARTIAL\n@@TG_USE\n" });
+  await assert.rejects(run(t, active.g.removeTinkerglass()), /still active.*Nothing was removed/);
+  assert.equal(active.rms().length, 0);
+  const n3 = await tgGoggles(t, { model: "N3" });
+  await assert.rejects(run(t, n3.g.removeTinkerglass()), /Nothing was removed/);
+  assert.equal(n3.rms().length, 0);
+  const ro = await tgGoggles(t, { remounts: false });
+  await assert.rejects(run(t, ro.g.removeTinkerglass()), /nothing was removed/);
+  assert.equal(ro.rms().length, 0);
+});
+
+test("a removal that fails says so and leaves /vendor read-only", async (t) => {
+  const x = await tgGoggles(t, { rmOut: "rm: v0.3.0: Device or resource busy\n@@LEFT\n" });
+  await assert.rejects(run(t, x.g.removeTinkerglass()), /could not remove all.*busy/);
+  assert.equal(x.mount(), "ro");
 });
